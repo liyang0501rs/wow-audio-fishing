@@ -105,6 +105,7 @@ class FishingEngine:
         emit: Callable[[str, dict[str, Any]], None] | None = None,
         preview_score: Callable[[float], None] | None = None,
         bait: tuple[BaitHistory, Callable[[str, Callable[[], None] | None], None]] | None = None,
+        verify_audio_before_retry: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.cfg, self.source, self.detector = config, source, detector
@@ -121,6 +122,7 @@ class FishingEngine:
         self._last_audible = 0.0
         self._last_status = -math.inf
         self._near_miss = NearMissMonitor()
+        self._awaiting_audio = verify_audio_before_retry
 
     def _event(self, event: str, **data: Any) -> None:
         self.emit(event, {"state": self.state.value, **data})
@@ -178,6 +180,8 @@ class FishingEngine:
                 samples = np.asarray(chunk.samples)
                 if samples.size and not np.isfinite(samples).all():
                     raise RuntimeError("音频包含非有限数值，已停止")
+                if self._awaiting_audio and np.any(np.abs(samples) > 0.00003):
+                    self._awaiting_audio = False
                 rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if samples.size else 0.0
                 level = 20 * math.log10(rms + 1e-12)
                 if level > -75.0:
@@ -333,7 +337,9 @@ class FishingEngine:
                 self.stats.consecutive_timeouts += 1
                 self._event("timeout", consecutive=self.stats.consecutive_timeouts)
                 self._clear_audio()
-                if self.stats.consecutive_timeouts >= self.cfg.limits.max_consecutive_timeouts:
+                if self._awaiting_audio:
+                    self._pause("首竿全程未采到游戏声音，未重抛；请用 listen 检查采音")
+                elif self.stats.consecutive_timeouts >= self.cfg.limits.max_consecutive_timeouts:
                     self._pause("连续超时")
                 else:
                     self._deadline = now + timing.retry_wait_seconds

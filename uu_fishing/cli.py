@@ -615,14 +615,7 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             detector = _detector(cfg)
             phase = "实时音频"
             source = stack.enter_context(_source(cfg, target=target, cancel=controls.stop_event))
-            first = source.read()  # Verify actual frame delivery, not just the existence of a device.
-            if real_input and source.mac_app is not None and target_problem is None:
-                # macOS may supply silent frames before the capture permission is granted.
-                deadline = time.monotonic() + 3.0
-                while not np.any(np.abs(first.samples) > 0.00003):
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("直采没有收到目标应用的声音，未发键；请让游戏出声，并确认 UU Fishing Audio 已获系统音频录制权限")
-                    first = source.read()
+            source.read()  # A quiet game still supplies frames; a broken stream does not.
             if auto_start and not mac_select:
                 phase = "启动倒计时"
                 if not _countdown(delay, controls.stop_event.is_set, consume=source.read,
@@ -657,6 +650,7 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
 
             engine = FishingEngine(cfg, source, detector, action, lambda: desktop.is_focused(target),
                                     controls, emit=emit, bait=bait,
+                                    verify_audio_before_retry=real_input and source.mac_app is not None,
                                     preview_score=preview_score if show_button is not None else None)
             phase = "钓鱼循环"
             engine.run()
