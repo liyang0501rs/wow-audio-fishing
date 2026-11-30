@@ -17,8 +17,7 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class AudioConfig:
-    device: str = "BlackHole"
-    capture_rate: int = 48000
+    macos_app: str = "auto"
     block_seconds: float = 0.1
     read_timeout: float = 3.0
     queue_seconds: float = 2.0
@@ -111,9 +110,9 @@ def _string(value: Any, name: str, *, empty: bool = True) -> None:
 
 def validate_config(cfg: AppConfig) -> AppConfig:
     a, d, i, t, limits = cfg.audio, cfg.detector, cfg.input, cfg.timing, cfg.limits
-    _string(a.device, "audio.device", empty=False)
     _string(a.windows_device, "audio.windows_device", empty=False)
-    _number(a.capture_rate, "audio.capture_rate", 16000, 192000, integer=True)
+    if a.macos_app not in ("auto", "wow", "uu", "windows_app"):
+        raise ConfigError('audio.macos_app 必须是 "auto"、"wow"、"uu" 或 "windows_app"')
     _number(a.block_seconds, "audio.block_seconds", 0.02, 0.5)
     _number(a.read_timeout, "audio.read_timeout", 0.5, 30)
     _number(a.queue_seconds, "audio.queue_seconds", 0.2, 10)
@@ -158,6 +157,10 @@ def config_from_dict(data: dict[str, Any], *, base_dir: Path = PROJECT_ROOT) -> 
         section = data.get(name, {})
         if not isinstance(section, dict):
             raise ConfigError(f"[{name}] 必须是 TOML 表")
+        if name == "audio":
+            # Accept old settings files; direct capture gets its format from the app.
+            section = {k: v for k, v in section.items()
+                       if k not in ("device", "capture_rate", "macos_capture")}
         extra = set(section) - {f.name for f in fields(cls)}
         if extra:
             raise ConfigError(f"[{name}] 中未知选项: " + ", ".join(sorted(extra)))

@@ -5,8 +5,6 @@ from pathlib import Path
 from runpy import run_path
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files
-
 if sys.platform != "darwin" or platform.machine() != "arm64":
     raise SystemExit("Build UU Fishing.app on macOS using native arm64 Python (not Rosetta).")
 
@@ -22,10 +20,8 @@ a = Analysis(
         (str(root / "config.toml"), "."),
         (str(root / "README.md"), "."),
         (str(root / "third_party"), "third_party"),
-        # SoundCard's CFFI backend reads its CoreAudio header at import time.
-        *collect_data_files("soundcard"),
+        (str(root / "uu_fishing" / "macos_audio_tap.m"), "uu_fishing"),
     ],
-    hiddenimports=["soundcard", "soundcard.coreaudio", "_cffi_backend"],
 )
 pyz = PYZ(a.pure)
 exe = EXE(
@@ -56,6 +52,5 @@ app = BUNDLE(
         "CFBundleDisplayName": app_name,
         "CFBundleVersion": version,
         "LSUIElement": True,
-        "NSMicrophoneUsageDescription": "UU Fishing uses the configured BlackHole virtual input after you click Start.",
     },
 )

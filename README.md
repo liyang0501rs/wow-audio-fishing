@@ -1,10 +1,10 @@
 # WoW Audio Fishing · Windows / Mac 纯音频钓鱼
 
-> **推荐在远程控制端运行本工具：Windows PC 或搭载 Apple M 系列芯片的 Mac。** 《魔兽世界》运行在另一台 Windows PC，通过网易 UU 远程连接；Mac 也可用微软 Windows App。
+> **可以在本机玩《魔兽世界》，也可以在 Windows 或 Apple 芯片 Mac 上远程控制。** 远程游戏可通过网易 UU 连接；Mac 也可用微软 Windows App。
 >
 > **友好建议：** 也可以在运行《魔兽世界》的 Windows 电脑上使用，但请直接打开战网，不要通过网易 DD 启动战网，否则工具的自动按键会失效。
 
-采音自动按平台选择：**Windows 用 WASAPI 输出回环（无需虚拟声卡），Mac 用 BlackHole 2ch**。两端共用识别和钓鱼流程；远程使用时，按键经前台远程客户端转发。工具不截图、不读取游戏进程。请先确认游戏和服务器规则允许这种自动化。
+采音自动按平台选择：**Windows 用 WASAPI 输出回环，Mac 用 Core Audio Tap 直接采集目标应用的播放音频**。Mac 可继续用扬声器或耳机听游戏，系统音量键照常工作，无需切换输出设备。两端共用识别和钓鱼流程；远程使用时，按键由前台远程客户端转发。工具不截图、不读取游戏内存。请先确认游戏和服务器规则允许这种自动化。
 
 > 公开版不包含游戏音效，必须准备有权使用的咬钩 WAV。重新分发录音前请确认授权。
 
@@ -28,9 +28,10 @@ New-Item -ItemType Directory -Force user_templates, recordings | Out-Null
 
 ### Mac（终端）
 
-安装原生 **Python 3.12（arm64，不用 Rosetta）**、[BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)，以及你使用的远程客户端，再执行：
+需要 **macOS 14.2 或更新版本**、原生 **Python 3.12（arm64，不用 Rosetta）**及苹果的 Xcode 命令行工具。可用 `xcode-select -p` 检查，未安装时运行 `xcode-select --install` 并按提示确认。首次采音会自动编译组件，不用安装音频驱动。然后执行：
 
 ```bash
+cd "$HOME"
 git clone https://github.com/liyang0501rs/wow-audio-fishing.git
 cd wow-audio-fishing
 python3.12 -m venv .venv
@@ -48,9 +49,9 @@ Windows 10 22H2 已验证回环采音和浮窗；自动按键尚未验证能否�
 
 ### Mac 音频与权限
 
-1. **先确认远程游戏有声，再切到 BlackHole。** 先让 Mac 用扬声器或耳机输出，在 UU 或 Windows App 中启用远端声音播放，确认在 Mac 上确实能听到《魔兽世界》的音效。如果听不到，先检查远端 Windows PC 的系统音频输出和游戏内的音频输出设备。选错设备时，声音可能没有传到 Mac，切到 BlackHole 也无法让工具识别到声音。
-2. 确认有声后，将 Mac 输出切换到 **BlackHole 2ch**。如果自己也要听，在 Mac「音频 MIDI 设置」创建包含 **BlackHole 2ch 和扬声器／耳机**的多输出设备，再选它作为系统输出。不要用物理麦克风代替；同样输出到 BlackHole 的其他应用也可能混入声音。
-3. 在「系统设置 → 隐私与安全」给**实际启动工具的终端**（如 Terminal 或 WezTerm）授予音频输入权限和控制目标应用所需的辅助功能权限。新版 macOS 若有按应用授权的 **System & App Protection Override**，只授权实际使用的 UU / Windows App；不要关闭系统防护或开启整机控制。GUI 不需要全局热键的输入监控权限。
+1. 保持 Mac 正常输出到扬声器或耳机，本机 WoW 音频选「系统默认」。远程玩时，在 UU 或 Windows App 中启用远端声音在 Mac 播放。
+2. 首次采音时，按提示允许 **UU Fishing Audio** 录制系统音频。同一版本通常只需授权一次。按键权限单独设置：让实际启动工具的终端（如 Terminal 或 WezTerm）控制 **World of Warcraft.app** 或使用的远程客户端。新版 macOS 可在 **System & App Protection Override** 按目标授权；已能发键的权限无需重设。
+3. 浮窗默认按前台选本机 WoW、网易 UU 远程或 Windows App。`listen`、`record`、`doctor` 优先选择正在运行的本机 WoW；需要指定目标时，在 `config.toml` 的 `[audio]` 设置 `macos_app = "wow"`、`"uu"` 或 `"windows_app"`，默认是 `"auto"`。`devices` 可列出候选应用。已实测本机 WoW；远程连接请先用 `listen` 验证客户端确实能采到声音。
 
 ### 游戏内准备（启动前必做）
 
@@ -92,18 +93,37 @@ Windows 执行同样的子命令，把 `.venv/bin/python` 换成 `.\.venv\Script
 .venv/bin/python wow_fishing.py gui
 ```
 
+**可选：把 `fish` 设为 Mac 的启动命令。** 把下面几行加到 `~/.zshrc`（按实际克隆目录修改路径）；重新打开终端后，任意目录执行 `fish` 都能打开浮窗。如果系统已用 `fish` 命令启动 Fish Shell，请给钓鱼函数另起一个名字。
+
+```zsh
+fish() (
+    cd -- "$HOME/wow-audio-fishing" || exit 1
+    .venv/bin/python wow_fishing.py gui "$@"
+)
+```
+
+Windows 也可在 PowerShell 的 `$PROFILE.CurrentUserAllHosts` 中加同名函数。把路径改为项目的实际位置，重新打开 PowerShell：
+
+```powershell
+function fish {
+    Push-Location -LiteralPath 'C:\projects\wow-audio-fishing' -ErrorAction Stop
+    try { & '.\.venv\Scripts\python.exe' 'wow_fishing.py' 'gui' @args }
+    finally { Pop-Location }
+}
+```
+
 先切到游戏画面所在窗口（本机 WoW 或远程客户端），确认角色已手持鱼竿且尚未抛竿，再点红色按钮。橙色表示准备或等待重抛，绿色表示已抛竿并监听。**Windows 锁定点击时的具体前台窗口，Mac 默认锁定前台应用**；失焦会停止发键。Mac 在同一应用内换窗口或标签不一定触发暂停。左键点绿色或橙色按钮只停止钓鱼；**在浮窗上双击鼠标右键**或在终端按 `Ctrl+C` 完全退出。
 
 每次抛竿前会查 `last_bait.txt` 对应的缓存记录。没有记录或已过 10 分钟时，依次按 `0`、等 1 秒、按 `9`、等 6 秒再抛。红色按钮显示本次工具启动以来的收杆动作数，绿色显示近期分数，收杆后的橙色保留触发分数。按键被系统接受不等于游戏已完成操作。
 
 ## 排查与维护
 
-- 找不到声音：先确认控制端能听到远程游戏音效，再用 `devices` 检查选定的回环或 BlackHole；`doctor` 可测电平，`listen --seconds 60` 可只听、不发键。
-- 手按有效、程序没反应：Windows 检查远程窗口焦点及客户端是否以管理员身份运行；Mac 检查实际启动工具的终端是否有对远程客户端的控制权限。`test-key` 默认只预览，加 `--send` 才发键。
+- 听不到或没有抛竿：先让游戏实际出声，再用 `devices` 检查候选应用或回环设备，运行 `doctor` 测电平，或用 `listen --seconds 60` 只听、不发键。Mac 只有静音时不会自动发键；请确认 **UU Fishing Audio** 的系统音频录制权限。
+- 手按有效、程序没反应：Windows 检查游戏／远程窗口焦点及运行权限；Mac 检查实际启动工具的终端是否获准控制游戏或远程客户端。`test-key` 默认只预览，加 `--send` 才发键。
 - 日志：`logs/fishing.jsonl` 为滚动文件，上限 10 MB；`session_id` 区分运行。Windows 用 `Get-Content .\logs\fishing.jsonl -Wait -Tail 20`，Mac 用 `tail -F logs/fishing.jsonl`。日志、录音和鱼饵状态不应提交。
 - 源码位于 `uu_fishing/`，设置见 `config.toml`，`scripts/` 包含模板测试与 macOS 打包入口。仓库不提供编译好的 App。
 
 ## 来源与许可
 
 - 本项目代码使用 [MIT 许可证](LICENSE)。声谱指纹与部分 macOS 输入代码源自 Richard Franklin 的 [rsamf/wow-fishing-forever](https://github.com/rsamf/wow-fishing-forever/tree/a6c4da4fd8dfbdf9bc80c20e8ed656701f6d2ea7)；保留其[原始版权及 MIT 许可证](third_party/rsamf/LICENSE)和[改动与来源记录](third_party/rsamf/NOTICE.txt)。
-- [ExistentialAudio/BlackHole](https://github.com/ExistentialAudio/BlackHole) 是单独安装的音频设备驱动，不随本仓库分发；第三方依赖适用各自的许可证。游戏音效不在本项目的 MIT 授权范围内。
+- 第三方依赖适用各自的许可证。游戏音效不在本项目的 MIT 授权范围内。

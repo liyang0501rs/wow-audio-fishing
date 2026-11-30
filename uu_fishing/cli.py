@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import re
@@ -52,12 +53,16 @@ def _desktop_backend():
     raise RuntimeError("窗口控制仅支持 macOS 和 Windows")
 
 
-def _source(cfg: AppConfig):
+def _source(cfg: AppConfig, *, target=None, cancel=None):
     from .audio import LiveAudioSource
-    return LiveAudioSource(device=cfg.audio.device, capture_rate=cfg.audio.capture_rate,
-                           sample_rate=22050, block_seconds=cfg.audio.block_seconds,
+    mac_app = None
+    if sys.platform == "darwin":
+        from .macos_audio import choose_capture_app
+        mac_app = choose_capture_app(cfg.audio.macos_app, target.pid if target is not None else None)
+    return LiveAudioSource(sample_rate=22050, block_seconds=cfg.audio.block_seconds,
                            read_timeout=cfg.audio.read_timeout,
-                           queue_seconds=cfg.audio.queue_seconds, windows_device=cfg.audio.windows_device)
+                           queue_seconds=cfg.audio.queue_seconds, windows_device=cfg.audio.windows_device,
+                           mac_app=mac_app, cancel=cancel if mac_app is not None else None)
 
 
 def _finite(value: float, name: str, lo: float, hi: float) -> float:
@@ -127,18 +132,23 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_devices(args: argparse.Namespace) -> int:
-    from .audio import list_devices
-    devices = list_devices()
+    if sys.platform == "darwin":
+        from .macos_audio import list_capture_apps
+        apps = list_capture_apps()
+        for app in apps:
+            print(f"{app.name} | PID={app.pid} | macos_app={app.kind}")
+        if not apps:
+            print("没有可直采的应用；请先打开本机 WoW 或远程客户端。")
+        return 0
+    if sys.platform != "win32":
+        raise RuntimeError("实时采音仅支持 macOS 或 Windows；可用 WAV 离线识别")
+    from .wasapi import list_loopbacks
+    devices = list_loopbacks()
+    if not devices:
+        raise RuntimeError("没有可用的 WASAPI 输出回环；请检查本机的声音输出设备")
     for device in devices:
         print(f"{device.name} | id={device.id} | 输入通道={device.channels}")
-    if not devices:
-        if sys.platform == "win32":
-            raise RuntimeError("没有可用的 WASAPI 输出回环；请检查本机的声音输出设备")
-        raise RuntimeError("没有可用输入设备；请在 Mac 安装 BlackHole 2ch 并重启相关应用。")
-    if sys.platform == "win32":
-        print('audio.windows_device 默认为 "default"；可指定唯一回环名称或以上编号，不使用麦克风。')
-    else:
-        print("配置 audio.device 使用唯一名称；程序不会自动退回物理麦克风。")
+    print('audio.windows_device 默认为 "default"；可指定唯一回环名称或以上编号，不使用麦克风。')
     return 0
 
 
@@ -206,7 +216,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print("[INFO] Windows 使用 WASAPI 输出回环，只检查采音，不请求发键权限。")
     if not args.no_audio:
         ok = _probe_audio(cfg, args.probe_seconds) and ok
-    print("不会发键；选定设备上的其他应用声音可能混入。")
+    print("不会发键。仅在采集整个输出设备时，其他应用声音可能混入。")
     print("doctor 只检查，不启动运行，也不会驻留。")
     if ok and sys.platform == "darwin":
         print("要启动真实循环，在同一 Mac 终端运行：.venv/bin/python wow_fishing.py run --enable-input --minutes 3 --max-reels 3")
@@ -250,7 +260,10 @@ def _probe_audio(cfg: AppConfig, seconds: float) -> bool:
                 peak = max(peak, 20 * math.log10(rms + 1e-12))
             print(f"[OK] 音频输入: {source.name}；探测最大块电平 {peak:.1f} dBFS")
             if peak < -75:
-                print("[WARN] 输入近静音。请播放远程游戏声音，检查是否输出到选定设备。静音不等于断流。")
+                if source.mac_app is not None:
+                    print("[WARN] 目标应用音频近静音；请让游戏实际出声，并确认 UU Fishing Audio 已获系统音频录制权限。")
+                else:
+                    print("[WARN] 输入近静音。请播放游戏声音，检查是否输出到选定设备。静音不等于断流。")
             elif peak < -35:
                 print("[WARN] 本次短时探测电平较低；可能只是未播放咬钩声。"
                       "这不是识别失败阈值，请在实际咬钩时录音验证，不要仅据此调整音量或检测阈值。")
@@ -448,6 +461,7 @@ def _listen_without_target(source, detector, controls, emit) -> None:
 
 
 def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int:
+    from .audio import AudioCancelled
     from .bait import bait_history
     from .engine import ActionBlocked, Controls, FishingEngine
     desktop = _desktop_backend()
@@ -575,24 +589,43 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                         if cfg.target.app_contains.casefold() not in front.app_name.casefold():
                             raise RuntimeError("前台应用不符合筛选条件")
                         target = front
+                    if target.pid == os.getpid():
+                        raise RuntimeError("浮窗不是游戏目标，请切回游戏再重新启动")
                 except Exception as exc:
+                    target = None
                     target_problem = str(exc)
                     log.write("target_unavailable", detail=target_problem)
                     _monitor_line("目标未确认｜仅监听，不发键")
-            phase = "加载音效模板"
-            detector = _detector(cfg)
-            phase = "实时音频"
-            source = stack.enter_context(_source(cfg))
-            source.read()  # Verify actual frame delivery, not just the existence of a device.
-            if auto_start:
-                phase = "启动倒计时"
+            delay = 0.0
+            if auto_start and show_button is None:
                 delay = cfg.input.start_delay_seconds
                 if not mac and real_input and not delay:
                     delay = 3.0
                 if getattr(args, "delay", None) is not None:
                     delay = _finite(args.delay, "倒计时", 0, 30)
-                if not _countdown(0.0 if show_button is not None else delay,
-                                  controls.stop_event.is_set, consume=source.read,
+            # macOS captures the same process it controls, so resolve it after the countdown.
+            mac_select = mac and show_button is None and select_at_deadline
+            if mac_select:
+                phase = "启动倒计时"
+                if not _countdown(delay, controls.stop_event.is_set, show=hud.show if hud is not None else None):
+                    return 0
+                phase = "锁定前台窗口"
+                target = _focused_target(cfg)
+            phase = "加载音效模板"
+            detector = _detector(cfg)
+            phase = "实时音频"
+            source = stack.enter_context(_source(cfg, target=target, cancel=controls.stop_event))
+            first = source.read()  # Verify actual frame delivery, not just the existence of a device.
+            if real_input and source.mac_app is not None and target_problem is None:
+                # macOS may supply silent frames before the capture permission is granted.
+                deadline = time.monotonic() + 3.0
+                while not np.any(np.abs(first.samples) > 0.00003):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("直采没有收到目标应用的声音，未发键；请让游戏出声，并确认 UU Fishing Audio 已获系统音频录制权限")
+                    first = source.read()
+            if auto_start and not mac_select:
+                phase = "启动倒计时"
+                if not _countdown(delay, controls.stop_event.is_set, consume=source.read,
                                   show=hud.show if hud is not None else None):
                     return 0
             phase = "锁定前台窗口"
@@ -603,7 +636,7 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             source.flush()  # Never pass preflight/countdown audio to the detector.
             if target is None:
                 log.write("run_start", version=__version__, real_input=False, target=None,
-                          target_scope="listen_only", config=cfg.to_dict())
+                          target_scope="listen_only", audio_source=source.name, config=cfg.to_dict())
                 phase = "仅监听"
                 _listen_without_target(source, detector, controls, emit)
                 phase = "关闭音频和状态条"
@@ -613,12 +646,12 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                 bait_keyboards = {key: keyboard_type(target, key=key, hold_seconds=cfg.input.hold_seconds)
                                   for key in ("0", "9")}
                 bait = (bait_history(cfg.base_dir / "last_bait.txt"), bait_action)
-            _monitor_line(f"目标：{target.app_name}")
+            _monitor_line(f"目标：{target.app_name}｜采音：{source.name}")
             if real_input and not auto_start:
                 _monitor_line("切回目标窗口，按 F8 开始")
             log.write("run_start", version=__version__, real_input=real_input,
                       target=vars(target), target_scope="app" if mac and isinstance(target, desktop.AppInfo) else "window",
-                      config=cfg.to_dict())
+                      audio_source=source.name, config=cfg.to_dict())
             def preview_score(score: float) -> None:
                 show_button(score=score)
 
@@ -628,6 +661,9 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             phase = "钓鱼循环"
             engine.run()
             phase = "关闭音频和状态条"
+    except AudioCancelled:
+        if not controls.stop_event.is_set():
+            raise
     except (OSError, RuntimeError, ValueError) as exc:
         log.write("run_error", phase=phase, detail=str(exc))
         raise RuntimeError(f"{phase}：{exc}（日志：{path}）") from exc
@@ -663,7 +699,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="macOS / Windows 远程纯音频钓鱼")
+    parser = argparse.ArgumentParser(description="macOS / Windows 本机或远程纯音频钓鱼")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--config", type=Path, default=None, help="TOML；相对路径以该文件目录为基准")
     subs = parser.add_subparsers(dest="command", required=True)
@@ -675,7 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
         return sub
 
     command("config", "验证并显示解析后的配置（不写文件）", cmd_config)
-    command("devices", "列出当前平台的采音设备", cmd_devices)
+    command("devices", "列出 Mac 采音应用或 Windows 回环设备", cmd_devices)
     command("windows", "列出窗口与明确前台标记", cmd_windows)
     command("templates", "检查内置/自定义音效模板", cmd_templates)
     doctor = command("doctor", "检查环境、模板和采音，不发键", cmd_doctor)
@@ -721,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--threshold", type=float)
     run.add_argument("--minutes", type=float)
     run.add_argument("--max-reels", type=int)
-    command("gui", "打开 Mac 单按钮浮窗；点击才启动定向钓鱼", cmd_gui)
+    command("gui", "打开钓鱼浮窗；点击才开始采音和发键", cmd_gui)
     return parser
 
 

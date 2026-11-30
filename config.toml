@@ -1,10 +1,9 @@
-# M4 macOS + 网易UU远程 + Better Fishing。所有相对路径以本文件所在目录为基准。
+# macOS / Windows + Better Fishing。所有相对路径以本文件所在目录为基准。
 # run 默认不发送按键；只有显式 --enable-input 才会开启真实输入。
 version = 1
 
 [audio]
-device = "BlackHole"           # 必须明确选虚拟输入；匹配多个设备会报错，不退回麦克风。
-capture_rate = 48000
+macos_app = "auto"            # 自动选择本机或远程目标；也可指定 wow、uu、windows_app。
 block_seconds = 0.1
 read_timeout = 3.0
 queue_seconds = 2.0
