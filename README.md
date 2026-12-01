@@ -8,36 +8,29 @@
 
 > 公开版不包含游戏音效，必须准备有权使用的咬钩 WAV。重新分发录音前请确认授权。
 
-<sub>AI 请直接读取 [docs/AI_SETUP.md](docs/AI_SETUP.md) 进行自动安装部署，并告知用户使用方式。</sub>
+<sub>请把本项目交给 AI 时，让它按 [AI 搭建手册](docs/AI_SETUP.md) 执行安装、注册 `fish` 并核对游戏键位。</sub>
 
 ## 1. 安装
 
-先安装 Git，以便运行下面的 `git clone`。两个平台共用同一份 `requirements.txt`；安装时会自动跳过另一平台的依赖。不要跨系统复制 `.venv`。
+先[下载仓库 ZIP](https://github.com/liyang0501rs/wow-audio-fishing/archive/refs/heads/main.zip) 并解压，或用 Git 克隆，然后进入项目目录。安装器会复用或准备 Python 3.12，安装平台依赖并注册 `fish`。不要跨系统复制 `.venv`。
 
 ### Windows（PowerShell）
 
-在运行工具的 Windows 电脑上安装 **x64 Python 3.12**（远程使用时另装网易 UU 远程），再执行：
-
 ```powershell
-git clone https://github.com/liyang0501rs/wow-audio-fishing.git
-cd wow-audio-fishing
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-New-Item -ItemType Directory -Force user_templates, recordings | Out-Null
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
+
+要求 Windows x64。安装后用新开的 PowerShell 或命令提示符输入 `fish`。若只用原窗口，也可在仓库里运行 `.\fish.cmd`。
 
 ### Mac（终端）
 
-需要 **macOS 14.2 或更新版本**、原生 **Python 3.12（arm64，不用 Rosetta）**及苹果的 Xcode 命令行工具。可用 `xcode-select -p` 检查，未安装时运行 `xcode-select --install` 并按提示确认。首次采音会自动编译组件，不用安装音频驱动。然后执行：
+需要 **macOS 14.2 或更新版本**和 Apple 芯片，使用原生 zsh 终端。缺少苹果的 Xcode 命令行工具时，按系统提示安装，再重跑安装命令。
 
 ```bash
-cd "$HOME"
-git clone https://github.com/liyang0501rs/wow-audio-fishing.git
-cd wow-audio-fishing
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-mkdir -p user_templates recordings
+/bin/sh scripts/setup.sh
 ```
+
+安装后用新开的 zsh 终端输入 `fish`。两个平台都可在安装命令末尾加 `--launch`，装完直接打开空闲浮窗。
 
 ## 2. 声音、权限与游戏键位
 
@@ -66,7 +59,7 @@ Windows 10 22H2 已验证回环采音和浮窗；自动按键尚未验证能否�
 
 把至少一个有权使用的 PCM WAV 放入 `user_templates/`。片段从咬钩声起点开始，至少 `0.6` 秒，不要把抛竿入水声剪进去。`config.toml` 默认关闭内置模板。已有模板可直接运行下面的 `templates` 检查，跳过录制和裁切。
 
-可在[上游音效目录](https://github.com/rsamf/wow-fishing-forever/tree/a6c4da4fd8dfbdf9bc80c20e8ed656701f6d2ea7/src/wowfish/assets/clips)查到 `fishbite.wav` 和 `fishingbobber_1.wav` 至 `fishingbobber_3.wav` 的来源。若你有权本地使用，可将四个文件按原名放入 `assets/bites/`，再设置 `use_builtin = true`；否则继续使用有权使用的自备模板。该链接仅用于溯源，上游代码的 MIT 许可证不授予游戏音效使用或再分发权。
+如果有权本地使用[上游音效](https://github.com/rsamf/wow-fishing-forever/tree/a6c4da4fd8dfbdf9bc80c20e8ed656701f6d2ea7/src/wowfish/assets/clips)，在安装命令末尾加 `--upstream-templates`，即可自动下载、校验并在本机启用；也可用 `--templates-dir <实际目录>` 导入自备 WAV。`fish` 自动选用安装器生成的本机配置；单独运行诊断命令时请附 `--config .env.fishing.toml`（如果已生成）。上游代码的 MIT 许可证不授予游戏音效使用或再分发权。
 
 如果有权录制音频，也可以用以下命令录一段、手动抛竿，再按波形实测时间裁切。`8.2` 只是示例起点：
 
@@ -81,38 +74,13 @@ Windows 执行同样的子命令，把 `.venv/bin/python` 换成 `.\.venv\Script
 
 ## 4. 启动与停止
 
-在项目根目录运行对应命令（换终端后先 `cd` 到项目目录）：
+在 **Windows PowerShell / 命令提示符**或 **Mac zsh** 的任意目录打开浮窗：
 
-```powershell
-# Windows PowerShell
-.\.venv\Scripts\python.exe wow_fishing.py gui
+```text
+fish
 ```
 
-```bash
-# Mac 终端
-.venv/bin/python wow_fishing.py gui
-```
-
-**可选：把 `fish` 设为 Mac 的启动命令。** 把下面几行加到 `~/.zshrc`（按实际克隆目录修改路径）；重新打开终端后，任意目录执行 `fish` 都能打开浮窗。如果系统已用 `fish` 命令启动 Fish Shell，请给钓鱼函数另起一个名字。
-
-```zsh
-fish() (
-    cd -- "$HOME/wow-audio-fishing" || exit 1
-    .venv/bin/python wow_fishing.py gui "$@"
-)
-```
-
-Windows 也可在 PowerShell 的 `$PROFILE.CurrentUserAllHosts` 中加同名函数。把路径改为项目的实际位置，重新打开 PowerShell：
-
-```powershell
-function fish {
-    Push-Location -LiteralPath 'C:\projects\wow-audio-fishing' -ErrorAction Stop
-    try { & '.\.venv\Scripts\python.exe' 'wow_fishing.py' 'gui' @args }
-    finally { Pop-Location }
-}
-```
-
-先切到游戏画面所在窗口（本机 WoW 或远程客户端），确认角色已手持鱼竿且尚未抛竿，再点红色按钮。橙色表示准备或等待重抛，绿色表示已抛竿并监听。**Windows 锁定点击时的具体前台窗口，Mac 默认锁定前台应用**；失焦会停止发键。Mac 在同一应用内换窗口或标签不一定触发暂停。左键点绿色或橙色按钮只停止钓鱼；**在浮窗上双击鼠标右键**或在终端按 `Ctrl+C` 完全退出。
+**浮窗出现后的第一件事：先切回本机 WoW，或正在显示游戏的远程客户端，再用左键点红色浮窗。** 确认角色已手持鱼竿且尚未抛竿。橙色表示准备或等待重抛，绿色表示已抛竿并监听。**Windows 锁定点击时的具体前台窗口，Mac 默认锁定前台应用**；失焦会停止发键。Mac 在同一应用内换窗口或标签不一定触发暂停。左键点绿色或橙色按钮只停止钓鱼；**在浮窗上双击鼠标右键**或在终端按 `Ctrl+C` 完全退出。
 
 每次抛竿前会查 `last_bait.txt` 对应的缓存记录。没有记录或已过 10 分钟时，依次按 `0`、等 1 秒、按 `9`、等 6 秒再抛。红色按钮显示本次工具启动以来的收杆动作数，绿色显示近期分数，收杆后的橙色保留触发分数。按键被系统接受不等于游戏已完成操作。
 
