@@ -463,7 +463,7 @@ def _listen_without_target(source, detector, controls, emit) -> None:
 def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int:
     from .audio import AudioCancelled
     from .bait import bait_history
-    from .engine import ActionBlocked, Controls, FishingEngine
+    from .engine import ActionBlocked, Controls, FishingEngine, FocusLost, InputDeferred
     desktop = _desktop_backend()
     mac = sys.platform == "darwin"
     keyboard_type = desktop.MacKeyboard if mac else desktop.WindowsKeyboard
@@ -511,6 +511,18 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             _monitor_line(f"鱼饵记录写入失败：{data['detail']}")
         elif event == "state" and data["state"] == "paused":
             _monitor_line(f"暂停：{data.get('reason', '已暂停')}")
+        elif event == "focus":
+            focused = data["focused"]
+            listening = focused and data["state"] in ("settle", "listen", "reel_wait")
+            _monitor_line("原目标已回到前台，继续" if focused else "等待切回原目标；计时继续")
+            if not focused:
+                bite_score = None
+            if show_button is not None:
+                show_button("green" if listening else "orange")
+            elif hud is not None:
+                text = "等待上钩" if listening else "等待抛竿"
+                hud.show(text if focused else "等待切回目标")
+            return
         elif event == "summary":
             _monitor_line(f"结束｜抛竿 {data['casts']}｜收杆 {data['reel_actions']}")
         # An action event follows a completed (or simulated) tap. A bite is not a reel.
@@ -547,9 +559,21 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
         if controls.stop_event.is_set() or controls.snapshot()[0]:
             raise ActionBlocked("已暂停/停止")
         if keyboard is not None:
+            submitted = False
+
+            def record_submission():
+                nonlocal submitted
+                submitted = True
+                if on_submitted is not None:
+                    on_submitted()
+
             try:
                 keyboard.press(targeted=True, cancelled=controls.stop_event.is_set,
-                               on_submitted=on_submitted)
+                               on_submitted=record_submission)
+            except desktop.TargetUnfocused as exc:
+                raise FocusLost(str(exc), submitted=submitted) from exc
+            except desktop.KeyBusy as exc:
+                raise InputDeferred(str(exc), submitted=submitted) from exc
             except desktop.FocusError as exc:
                 raise ActionBlocked(str(exc)) from exc
 

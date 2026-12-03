@@ -52,6 +52,14 @@ class FocusError(MacError):
     """The selected window is closed, unknown, or not the foreground window."""
 
 
+class TargetUnfocused(FocusError):
+    """Only the original target's focus is missing; wait for it to return."""
+
+
+class KeyBusy(FocusError):
+    """A physical modifier held by the user temporarily prevents input."""
+
+
 @dataclass(frozen=True)
 class WindowInfo:
     window_id: int
@@ -642,7 +650,7 @@ class MacKeyboard:
             if not allowed:
                 raise MacError(detail)
         if isinstance(self.target, WindowInfo) and not _window_is_open(backend, self.target):
-            raise FocusError("目标窗口已关闭、不可见或无法确认；不会发送按键")
+            raise TargetUnfocused("目标窗口已关闭、不可见或无法确认；不会发送按键")
         self._check_focus_and_modifiers(backend)
 
     def _check_focus_and_modifiers(self, backend: _MacFrameworks) -> None:
@@ -650,11 +658,11 @@ class MacKeyboard:
             focused = (_app_is_focused(self.target) if isinstance(self.target, AppInfo)
                        else _window_is_focused(backend, self.target))
         except Exception as exc:
-            raise FocusError("无法确认目标焦点") from exc
+            raise TargetUnfocused("无法确认目标焦点") from exc
         if not focused:
-            raise FocusError("目标不在前台或焦点无法确认")
+            raise TargetUnfocused("目标不在前台或焦点无法确认")
         if backend.modifier_flags() & _MODIFIER_MASK:
-            raise MacError("检测到用户按住 Ctrl/Shift/Alt/Option/Cmd，拒绝发键；请自行松开修饰键")
+            raise KeyBusy("检测到用户按住 Ctrl/Shift/Alt/Option/Cmd，拒绝发键；请自行松开修饰键")
 
     def _hold_key(self, backend: _MacFrameworks) -> None:
         deadline = time.monotonic() + self.hold_seconds

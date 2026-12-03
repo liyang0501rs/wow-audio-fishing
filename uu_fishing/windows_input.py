@@ -15,6 +15,14 @@ class FocusError(RuntimeError):
     """The locked window is not safe to send input to."""
 
 
+class TargetUnfocused(FocusError):
+    """Only the original target's focus is missing; wait for it to return."""
+
+
+class KeyBusy(FocusError):
+    """A key held by the user temporarily prevents input."""
+
+
 @dataclass(frozen=True)
 class WindowInfo:
     window_id: int
@@ -181,13 +189,17 @@ class WindowsKeyboard:
             raise ValueError("Windows 发键必须启用前台窗口校验")
         with _key_lock:
             api = _api()
+            if not is_focused(self.target):
+                raise TargetUnfocused("目标窗口失焦；未发键")
             if any(api.key_state(mod) & 0x8000 for mod in _MODIFIERS):
-                raise FocusError("请松开 Ctrl、Alt、Shift 和 Windows 键")
+                raise KeyBusy("请松开 Ctrl、Alt、Shift 和 Windows 键")
             vk = api.map_key(self.scan, 3)  # MAPVK_VSC_TO_VK_EX
             if vk and api.key_state(vk) & 0x8000:
-                raise FocusError("目标按键正被手动按住")
-            if cancelled() or not is_focused(self.target):
-                raise FocusError("已停止或目标窗口失焦；未发键")
+                raise KeyBusy("目标按键正被手动按住")
+            if cancelled():
+                raise FocusError("已停止；未发键")
+            if not is_focused(self.target):
+                raise TargetUnfocused("目标窗口失焦；未发键")
             # SendInput goes to the current foreground, not directly to an HWND.
             _send_scan(self.scan, up=False)
             try:
@@ -202,5 +214,7 @@ class WindowsKeyboard:
             finally:
                 # Release an already-sent down event even if the user switched windows.
                 _send_scan(self.scan, up=True)
-            if cancelled() or not is_focused(self.target):
-                raise FocusError("已停止或目标窗口失焦；已松键")
+            if cancelled():
+                raise FocusError("已停止；已松键")
+            if not is_focused(self.target):
+                raise TargetUnfocused("目标窗口失焦；已松键")

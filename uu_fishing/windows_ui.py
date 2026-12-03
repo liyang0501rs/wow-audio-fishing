@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 
-from .button_ui import _BUTTON_SIZE, _FONT_SIZE, _ButtonController, _ButtonGesture, _RunSession, _button_position
+from .button_ui import _BUTTON_SIZE, _FONT_FACE, _FONT_SIZE, _ButtonController, _ButtonGesture, _RunSession, _button_position
 from .windows_input import _bind
 
 
@@ -91,18 +91,17 @@ def _run_window(controller: _ButtonController) -> None:
     def paint(hwnd):
         ps = _Paint()
         dc = begin_paint(hwnd, c.byref(ps))
-        color, number = display
+        color, number, ink = display
         rect = w.RECT(0, 0, size, size)
         bg = brush(palette[color])
         try:
             fill(dc, c.byref(rect), bg)
             if number:
-                height = min(_FONT_SIZE, 86 // len(number))
-                handle = font(-height, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, "Segoe UI")
+                handle = font(-_FONT_SIZE, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, _FONT_FACE)
                 previous = select(dc, handle) if handle else None
                 try:
                     background(dc, 1)  # TRANSPARENT
-                    text_color(dc, 0xffffff if color == "red" else 0)
+                    text_color(dc, 0xffffff if ink == "white" else 0)
                     draw_text(dc, number, -1, c.byref(rect), 0x25)  # center | vcenter | singleline
                 finally:
                     if previous:

@@ -17,10 +17,12 @@ class ButtonUpdate(Protocol):
 
 
 _RunSession = Callable[[Controls, ButtonUpdate], None]
+_ButtonDisplay = tuple[str, str, str]  # background, text, text color
 _ACTIVE_COLORS = ("orange", "green")
 _SCORE_INTERVAL = 0.2
 _BUTTON_SIZE = 60
-_FONT_SIZE = 48
+_FONT_FACE = "Arial"
+_FONT_SIZE = 24
 
 
 def _button_position(left, top, width, height):
@@ -82,6 +84,8 @@ class _Session:
                 self._color = color
                 self._peak = None
                 self._reel_score = None
+            if color == "orange" and not reeled:
+                self._reel_score = None
             if self._color == "green" and score is not None and score > -1:
                 if self._peak is None or score > self._peak:
                     self._peak = score
@@ -115,7 +119,7 @@ class _ButtonController:
             self._reels += reels
             self._session = None
 
-    def click(self) -> tuple[str, str]:
+    def click(self) -> _ButtonDisplay:
         if self.exit_requested:
             return self.poll()
         if self._color in _ACTIVE_COLORS:
@@ -135,10 +139,10 @@ class _ButtonController:
             print(f"无法启动钓鱼线程：{exc}", file=sys.stderr)
         else:
             self._color = "orange"
-            return "orange", ""
+            return "orange", "", "black"
         return self.poll()
 
-    def poll(self) -> tuple[str, str]:
+    def poll(self) -> _ButtonDisplay:
         session = self._session
         active_reels = 0
         reel_score = None
@@ -159,12 +163,12 @@ class _ButtonController:
                             self._score_text = "" if peak is None else str(round(peak * 100))
                             self._next_score_at = now + _SCORE_INTERVAL
                     self._color = color
-        if self._color == "red":
-            total_reels = self._reels + active_reels
-            return "red", str(total_reels) if total_reels else ""
-        if self._color == "green":
-            return "green", self._score_text
-        return "orange", "" if reel_score is None else str(round(reel_score * 100))
+        if self._color == "green" and self._score_text:
+            return "green", self._score_text, "black"
+        if self._color == "orange":
+            return "orange", "" if reel_score is None else str(round(reel_score * 100)), "black"
+        total_reels = self._reels + active_reels
+        return self._color, str(total_reels) if total_reels else "", "white"
 
     def request_exit(self) -> None:
         """Stop immediately; the native loop closes the window and joins the worker."""
@@ -220,7 +224,7 @@ def _button_class(ak, objc):
                 self._controller.request_exit()
 
         @objc.python_method
-        def render(self, display: tuple[str, str]) -> None:
+        def render(self, display: _ButtonDisplay) -> None:
             if self._display != display:
                 self._display = display
                 self.setNeedsDisplay_(True)
@@ -235,7 +239,7 @@ def _button_class(ak, objc):
                 "orange": ak.NSColor.systemOrangeColor,
                 "green": ak.NSColor.systemGreenColor,
             }
-            color, number = self._display
+            color, number, ink = self._display
             palette[color]().setFill()
             path = ak.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
                 ak.NSInsetRect(self.bounds(), 1.0, 1.0), 8.0, 8.0,
@@ -245,21 +249,14 @@ def _button_class(ak, objc):
             path.stroke()
             if number:
                 bounds = self.bounds()
-                font_size = _FONT_SIZE
-                font = ak.NSFont.monospacedDigitSystemFontOfSize_weight_
+                font = ak.NSFont.fontWithName_size_(f"{_FONT_FACE}-BoldMT", _FONT_SIZE)
                 attributes = {
-                    ak.NSFontAttributeName: font(font_size, ak.NSFontWeightBold),
-                    ak.NSForegroundColorAttributeName: (ak.NSColor.whiteColor() if color == "red"
+                    ak.NSFontAttributeName: font or ak.NSFont.boldSystemFontOfSize_(_FONT_SIZE),
+                    ak.NSForegroundColorAttributeName: (ak.NSColor.whiteColor() if ink == "white"
                                                         else ak.NSColor.blackColor()),
                 }
                 text = ak.NSAttributedString.alloc().initWithString_attributes_(number, attributes)
                 size = text.size()
-                scale = min(1.0, (bounds.size.width - 6) / size.width,
-                            (bounds.size.height - 4) / size.height)
-                if scale < 1.0:
-                    attributes[ak.NSFontAttributeName] = font(font_size * scale, ak.NSFontWeightBold)
-                    text = ak.NSAttributedString.alloc().initWithString_attributes_(number, attributes)
-                    size = text.size()
                 text.drawAtPoint_(((bounds.size.width - size.width) / 2,
                                   (bounds.size.height - size.height) / 2))
 

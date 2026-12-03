@@ -23,6 +23,18 @@ class ActionBlocked(RuntimeError):
     """A focus/pause guard refused a key; pause rather than sending it elsewhere."""
 
 
+class InputDeferred(ActionBlocked):
+    """A temporary input guard blocked or interrupted an action."""
+
+    def __init__(self, reason: str, *, submitted: bool = False) -> None:
+        super().__init__(reason)
+        self.submitted = submitted
+
+
+class FocusLost(InputDeferred):
+    """The original target is no longer frontmost."""
+
+
 class State(str, Enum):
     PAUSED = "paused"
     RESYNC = "resync"
@@ -123,6 +135,7 @@ class FishingEngine:
         self._last_status = -math.inf
         self._near_miss = NearMissMonitor()
         self._awaiting_audio = verify_audio_before_retry
+        self._waiting_for_focus = False
 
     def _event(self, event: str, **data: Any) -> None:
         self.emit(event, {"state": self.state.value, **data})
@@ -153,6 +166,26 @@ class FishingEngine:
         self.stats.pauses += 1
         self._set_state(State.PAUSED, reason=reason)
 
+    def _wait_for_focus(self) -> None:
+        if not self._waiting_for_focus:
+            self._waiting_for_focus = True
+            self.stats.pauses += 1
+            self._clear_audio()
+            self._event("focus", focused=False)
+
+    def _restore_focus(self, now: float) -> None:
+        self._waiting_for_focus = False
+        self._clear_audio()
+        self._last_audible = now
+        if self.state in (State.SETTLE, State.LISTEN, State.REEL_WAIT):
+            if now >= self._cast_safe_after:
+                self._set_state(State.READY, reason="切回目标；原抛竿已到期")
+            elif self.state == State.REEL_WAIT:
+                # A bite heard before switching away is no longer actionable.
+                self._deadline = self._cast_safe_after
+                self._set_state(State.LISTEN, timeout=self._deadline - now)
+        self._event("focus", focused=True)
+
     def _tap(self, action: Callable[[], None] | None = None) -> bool:
         paused, generation = self.controls.snapshot()
         if self.controls.stop_event.is_set():
@@ -160,7 +193,7 @@ class FishingEngine:
         if paused or generation != self._generation:
             return False
         if not self._focus_ok():
-            raise ActionBlocked("目标不在前台或焦点无法确认")
+            raise FocusLost("目标不在前台或焦点无法确认")
         (self.action if action is None else action)()
         return True
 
@@ -209,7 +242,10 @@ class FishingEngine:
                 if paused:
                     continue
                 if not self._focus_ok():
-                    self._pause("目标失焦或无法确认")
+                    self._wait_for_focus()
+                    continue
+                if self._waiting_for_focus:
+                    self._restore_focus(now)
                     continue
                 silence = self.cfg.limits.silence_timeout_seconds
                 if silence > 0 and now - self._last_audible >= silence:
@@ -217,6 +253,12 @@ class FishingEngine:
                     continue
                 try:
                     self._step(now, chunk)
+                except FocusLost:
+                    self._wait_for_focus()
+                except InputDeferred:
+                    if self.state == State.REEL_WAIT and now >= self._cast_safe_after:
+                        self._deadline = self._cast_safe_after
+                        self._set_state(State.LISTEN, timeout=0.0)
                 except ActionBlocked as exc:
                     self._pause(str(exc))
                 if now - self._last_status >= 0.3:
@@ -243,6 +285,12 @@ class FishingEngine:
             if not self._tap():
                 return
             completed_at = self.clock()
+        except InputDeferred as exc:
+            if exc.submitted:
+                # An interrupted tap may have reached the game. Wait out the old cast.
+                self.state = State.RESYNC
+                self._cast_safe_after = max(self._cast_safe_after, self.clock() + timing.loot_wait_seconds)
+            raise
         finally:
             # Keep bite before action in the output, without writing it before the key.
             if bite is not None:
@@ -267,14 +315,14 @@ class FishingEngine:
             if now < self._deadline:
                 return False
             submitted = False
+            completed = False
 
             def mark_submitted() -> None:
                 nonlocal submitted
                 submitted = True
 
             try:
-                if not self._tap(lambda: press_key("9", mark_submitted)):
-                    return False
+                completed = self._tap(lambda: press_key("9", mark_submitted))
             finally:
                 if submitted:
                     # The key may already be sent even if focus changed during the hold.
@@ -284,7 +332,8 @@ class FishingEngine:
                     except OSError as exc:
                         self._event("bait_error", detail=str(exc))
                     self._event("bait_rod", key="9")
-            self._set_state(State.BAIT_SETTLE, seconds=CAST_DELAY)
+                if submitted or completed:
+                    self._set_state(State.BAIT_SETTLE, seconds=CAST_DELAY)
             return False
         if self.state == State.BAIT_SETTLE and now < self._deadline:
             return False
@@ -295,12 +344,21 @@ class FishingEngine:
             self._set_state(State.BAIT_SETTLE, seconds=wait)
             return False
         if age >= BAIT_INTERVAL:
-            if self._tap(lambda: press_key("0", None)):
-                self._deadline = self.clock() + ROD_DELAY
-                self._event("bait_start", key="0")
-                self._set_state(State.BAIT_WAIT_ROD, seconds=ROD_DELAY)
+            try:
+                sent = self._tap(lambda: press_key("0", None))
+            except InputDeferred as exc:
+                if exc.submitted:
+                    self._wait_for_rod()
+                raise
+            if sent:
+                self._wait_for_rod()
             return False
         return True
+
+    def _wait_for_rod(self) -> None:
+        self._deadline = self.clock() + ROD_DELAY
+        self._event("bait_start", key="0")
+        self._set_state(State.BAIT_WAIT_ROD, seconds=ROD_DELAY)
 
     def _step(self, now: float, chunk: Any) -> None:
         timing = self.cfg.timing
@@ -317,8 +375,14 @@ class FishingEngine:
             if not self._bait_ready(now):
                 return
             self._clear_audio()
-            if not self._tap():
-                return
+            try:
+                if not self._tap():
+                    return
+            except InputDeferred as exc:
+                if exc.submitted:
+                    self.state = State.RESYNC
+                    self._cast_safe_after = self.clock() + timing.settle_seconds + timing.bite_timeout_seconds
+                raise
             self._event("action", action="cast")
             self.stats.casts += 1
             self._cast_safe_after = now + timing.settle_seconds + timing.bite_timeout_seconds
@@ -328,8 +392,8 @@ class FishingEngine:
         if self.state == State.SETTLE:
             if now >= self._deadline:
                 self._clear_audio()
-                self._deadline = now + timing.bite_timeout_seconds
-                self._set_state(State.LISTEN, timeout=timing.bite_timeout_seconds)
+                self._deadline = self._cast_safe_after
+                self._set_state(State.LISTEN, timeout=max(0.0, self._deadline - now))
             return
         if self.state == State.LISTEN:
             if now >= self._deadline:
