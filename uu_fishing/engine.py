@@ -167,7 +167,7 @@ class FishingEngine:
         self._set_state(State.PAUSED, reason=reason)
 
     def _wait_for_focus(self) -> None:
-        if not self._waiting_for_focus:
+        if not self._waiting_for_focus and not self.controls.stop_event.is_set():
             self._waiting_for_focus = True
             self.stats.pauses += 1
             self._clear_audio()
