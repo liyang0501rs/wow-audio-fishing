@@ -426,6 +426,39 @@ def cmd_test_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_test_background_key(args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        raise ValueError("本次后台单键测试仅支持 macOS，本机 WoW")
+    if args.send and os.environ.get("SSH_CONNECTION"):
+        raise RuntimeError("请在 Mac 图形桌面的终端亲自运行；SSH 不发送游戏按键")
+    from .macos import MacKeyboard, local_wow_target
+
+    cfg = _cfg(args)
+    target = local_wow_target()
+    keyboard = MacKeyboard(target, key=cfg.input.action_key, hold_seconds=cfg.input.hold_seconds)
+    print(f"后台单键测试｜{target.app_name}（PID {target.pid}）｜{keyboard.key!r}", flush=True)
+    if not args.send:
+        print("仅预览；加 --send 才向这一个 WoW 进程提交一次按键。")
+        return 0
+    delay = _finite(args.delay, "倒计时", 0, 30)
+    print("请切到另一个应用并松开修饰键。仅发送一次，不启动钓鱼循环。", flush=True)
+    _countdown(delay)
+    submitted = False
+
+    def record_submission():
+        nonlocal submitted
+        submitted = True
+
+    try:
+        keyboard.press(targeted=True, background="only", on_submitted=record_submission)
+    except RuntimeError:
+        if submitted:
+            print("按下事件已提交，但测试中断；请先看 WoW 是否已抛竿，勿直接重试。", flush=True)
+        raise
+    print("已向后台 WoW 提交一次按下／松开；请观察游戏是否抛竿，前台应用是否收到字符。")
+    return 0
+
+
 def _listen_without_target(source, detector, controls, emit) -> None:
     """Keep the start button session useful, without simulating or sending any key."""
     from .engine import Stats
@@ -462,10 +495,10 @@ def _listen_without_target(source, detector, controls, emit) -> None:
 
 def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int:
     from .audio import AudioCancelled
-    from .bait import bait_history
     from .engine import ActionBlocked, Controls, FishingEngine, FocusLost, InputDeferred
     desktop = _desktop_backend()
     mac = sys.platform == "darwin"
+    background = False
     keyboard_type = desktop.MacKeyboard if mac else desktop.WindowsKeyboard
     if not mac and args.hotkeys:
         raise ValueError("Windows 不支持 F8/F9 全局热键；用浮窗按钮或 Ctrl+C 停止")
@@ -477,8 +510,6 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
     if controls is None:
         controls = Controls(paused=real_input and not auto_start)
     keyboard = None  # Without --enable-input no keyboard backend is used.
-    bait_keyboards = {}
-    bait = None
     target_problem = None
     log_dir = getattr(args, "log_dir", None) or PROJECT_ROOT / "logs"
     log = SessionLog(log_dir)
@@ -503,12 +534,6 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             _monitor_line(f"未达标 {data['score']:.2f}")
         elif event == "timeout":
             _monitor_line("超时")
-        elif event == "bait_start":
-            _monitor_line("补鱼饵")
-        elif event == "bait_rod":
-            _monitor_line("已按 9｜等待抛竿")
-        elif event == "bait_error":
-            _monitor_line(f"鱼饵记录写入失败：{data['detail']}")
         elif event == "state" and data["state"] == "paused":
             _monitor_line(f"暂停：{data.get('reason', '已暂停')}")
         elif event == "focus":
@@ -550,12 +575,10 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
         elif event == "state":
             if data["state"] == "paused":
                 hud.show("已暂停")
-            elif data["state"] in ("bait_wait_rod", "bait_settle"):
-                hud.show("补鱼饵")
             elif data["state"] in ("ready", "resync", "retry_wait"):
                 hud.show("等待抛竿")
 
-    def send_key(keyboard, on_submitted=None) -> None:
+    def action() -> None:
         if controls.stop_event.is_set() or controls.snapshot()[0]:
             raise ActionBlocked("已暂停/停止")
         if keyboard is not None:
@@ -564,12 +587,11 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             def record_submission():
                 nonlocal submitted
                 submitted = True
-                if on_submitted is not None:
-                    on_submitted()
 
             try:
+                options = {"background": "allow"} if background else {}
                 keyboard.press(targeted=True, cancelled=controls.stop_event.is_set,
-                               on_submitted=record_submission)
+                               on_submitted=record_submission, **options)
             except desktop.TargetUnfocused as exc:
                 raise FocusLost(str(exc), submitted=submitted) from exc
             except desktop.KeyBusy as exc:
@@ -577,11 +599,13 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             except desktop.FocusError as exc:
                 raise ActionBlocked(str(exc)) from exc
 
-    def action() -> None:
-        send_key(keyboard)
-
-    def bait_action(key: str, on_submitted) -> None:
-        send_key(bait_keyboards[key], on_submitted)
+    def target_ready() -> bool:
+        if not background:
+            return desktop.is_focused(target)
+        if desktop.wow_target_is_running(target):
+            return True
+        controls.stop("原 WoW 进程已退出或更换；请重新启动后台会话")
+        return False
 
     phase = "F8/F9 热键"
     try:
@@ -615,6 +639,12 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                         target = front
                     if target.pid == os.getpid():
                         raise RuntimeError("浮窗不是游戏目标，请切回游戏再重新启动")
+                    if mac and real_input and not os.environ.get("SSH_CONNECTION"):
+                        app = target if isinstance(target, desktop.AppInfo) else desktop.frontmost_app_info()
+                        if app is not None and app.pid == target.pid and desktop.wow_target_is_running(app):
+                            target = app
+                            background = True
+                            _monitor_line("本机 WoW 已锁定；切换到其他应用时继续钓鱼")
                 except Exception as exc:
                     target = None
                     target_problem = str(exc)
@@ -660,20 +690,17 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                 return 0
             if real_input:
                 keyboard = keyboard_type(target, key=cfg.input.action_key, hold_seconds=cfg.input.hold_seconds)
-                bait_keyboards = {key: keyboard_type(target, key=key, hold_seconds=cfg.input.hold_seconds)
-                                  for key in ("0", "9")}
-                bait = (bait_history(cfg.base_dir / "last_bait.txt"), bait_action)
             _monitor_line(f"目标：{target.app_name}｜采音：{source.name}")
             if real_input and not auto_start:
                 _monitor_line("切回目标窗口，按 F8 开始")
             log.write("run_start", version=__version__, real_input=real_input,
                       target=vars(target), target_scope="app" if mac and isinstance(target, desktop.AppInfo) else "window",
-                      audio_source=source.name, config=cfg.to_dict())
+                      audio_source=source.name, background=background, config=cfg.to_dict())
             def preview_score(score: float) -> None:
                 show_button(score=score)
 
-            engine = FishingEngine(cfg, source, detector, action, lambda: desktop.is_focused(target),
-                                    controls, emit=emit, bait=bait,
+            engine = FishingEngine(cfg, source, detector, action, target_ready,
+                                    controls, emit=emit,
                                     verify_audio_before_retry=real_input and source.mac_app is not None,
                                     preview_score=preview_score if show_button is not None else None)
             phase = "钓鱼循环"
@@ -709,7 +736,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
         run_args = argparse.Namespace(config=args.config, window_id=None,
                                       log_dir=getattr(args, "log_dir", None),
                                       enable_input=True, targeted=True, auto_start=True,
-                                      hotkeys=False, minutes=0.0, max_reels=0)
+                                      hotkeys=False, minutes=0.0, max_reels=getattr(args, "max_reels", 0))
         cmd_run(run_args, controls=controls, show_button=show)
 
     run_button_ui(run_session)
@@ -760,6 +787,9 @@ def build_parser() -> argparse.ArgumentParser:
     key_mode.add_argument("--targeted", action="store_true", help="定向发键（默认）")
     key_mode.add_argument("--system-event", action="store_true", help="测试系统事件；必须指定 --frontmost-app")
     key.add_argument("--delay", type=float)
+    background_key = command("test-background-key", "Mac 本机 WoW 后台单键测试，默认只预览", cmd_test_background_key)
+    background_key.add_argument("--send", action="store_true", help="只发送一次配置中的抛竿键")
+    background_key.add_argument("--delay", type=float, default=8.0, help="切换前台应用的倒计时（默认 8 秒）")
     run = command("run", "纯音频状态机；默认干跑，--enable-input 才发键", cmd_run)
     run.add_argument("--window-id", type=int, help="固定使用指定窗口；省略时锁定启动时的前台窗口")
     mode = run.add_mutually_exclusive_group()
@@ -775,7 +805,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--threshold", type=float)
     run.add_argument("--minutes", type=float)
     run.add_argument("--max-reels", type=int)
-    command("gui", "打开钓鱼浮窗；点击才开始采音和发键", cmd_gui)
+    gui = command("gui", "打开钓鱼浮窗；点击才开始采音和发键", cmd_gui)
+    gui.add_argument("--max-reels", type=int, default=0, help="本次会话的收杆上限，0 表示不限")
     return parser
 
 
