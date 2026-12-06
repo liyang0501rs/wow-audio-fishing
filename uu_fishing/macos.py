@@ -41,7 +41,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 
 class MacError(RuntimeError):
@@ -80,11 +80,10 @@ class AppInfo:
     launch_time: float | None = None
 
 
-def frontmost_app_info() -> AppInfo | None:
-    """Use AppKit's application identity without asking AX for a window."""
-    from AppKit import NSWorkspace
+_WOW_BUNDLE = "com.blizzard.worldofwarcraft"
 
-    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+
+def _app_info(app) -> AppInfo | None:
     if app is None or app.isTerminated():
         return None
     pid = int(app.processIdentifier())
@@ -93,6 +92,34 @@ def frontmost_app_info() -> AppInfo | None:
     launched = app.launchDate()
     return AppInfo(pid, str(app.localizedName() or app.bundleIdentifier() or "前台应用"),
                    float(launched.timeIntervalSinceReferenceDate()) if launched is not None else None)
+
+
+def frontmost_app_info() -> AppInfo | None:
+    """Use AppKit's application identity without asking AX for a window."""
+    from AppKit import NSWorkspace
+
+    return _app_info(NSWorkspace.sharedWorkspace().frontmostApplication())
+
+
+def local_wow_target() -> AppInfo:
+    """Select a single verified native WoW process."""
+    from AppKit import NSRunningApplication
+
+    apps = [_app_info(app) for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(_WOW_BUNDLE)]
+    running = [app for app in apps if app is not None]
+    if len(running) != 1 or running[0].launch_time is None:
+        raise MacError("未找到可唯一核验的本机 WoW；请打开一个 WoW 实例后重试")
+    return running[0]
+
+
+def wow_target_is_running(target: AppInfo | WindowInfo) -> bool:
+    if not isinstance(target, AppInfo) or target.launch_time is None:
+        return False
+    from AppKit import NSRunningApplication
+
+    app = NSRunningApplication.runningApplicationWithProcessIdentifier_(target.pid)
+    return (app is not None and app.bundleIdentifier() == _WOW_BUNDLE
+            and _app_info(app) == target)
 
 
 def _app_is_focused(target: AppInfo) -> bool:
@@ -609,7 +636,7 @@ def input_monitoring_status(request: bool = False) -> tuple[bool, str]:
 
 
 class MacKeyboard:
-    """Press one physical key only while the selected app or window is frontmost.
+    """Press a physical key while frontmost or in a verified native WoW process.
 
     Quartz cannot atomically lock user focus and post an event. We check again
     immediately before key-down and poll during the hold; any observed change
@@ -641,7 +668,8 @@ class MacKeyboard:
         self.hold_seconds = hold
         self._keycode = _KEYCODES[name]
 
-    def _check_ready(self, backend: _MacFrameworks, *, targeted: bool = False) -> None:
+    def _check_ready(self, backend: _MacFrameworks, *, targeted: bool = False,
+                     background: Literal["allow", "only"] | None = None) -> None:
         allowed, detail = backend.accessibility_status(False)
         if not allowed:
             raise MacError(detail)
@@ -651,32 +679,47 @@ class MacKeyboard:
                 raise MacError(detail)
         if isinstance(self.target, WindowInfo) and not _window_is_open(backend, self.target):
             raise TargetUnfocused("目标窗口已关闭、不可见或无法确认；不会发送按键")
-        self._check_focus_and_modifiers(backend)
+        self._check_focus_and_modifiers(backend, background=background)
 
-    def _check_focus_and_modifiers(self, backend: _MacFrameworks) -> None:
-        try:
-            focused = (_app_is_focused(self.target) if isinstance(self.target, AppInfo)
-                       else _window_is_focused(backend, self.target))
-        except Exception as exc:
-            raise TargetUnfocused("无法确认目标焦点") from exc
-        if not focused:
-            raise TargetUnfocused("目标不在前台或焦点无法确认")
+    def _check_focus_and_modifiers(self, backend: _MacFrameworks, *,
+                                   background: Literal["allow", "only"] | None = None) -> None:
+        if background is not None:
+            if not wow_target_is_running(self.target):
+                raise FocusError("原 WoW 进程已退出或更换")
+            if background == "only":
+                front = frontmost_app_info()
+                if front is None or front.pid == self.target.pid:
+                    raise FocusError("后台测试要求 WoW 保持在后台，且能确认另一个前台应用")
+        else:
+            try:
+                focused = (_app_is_focused(self.target) if isinstance(self.target, AppInfo)
+                           else _window_is_focused(backend, self.target))
+            except Exception as exc:
+                raise TargetUnfocused("无法确认目标焦点") from exc
+            if not focused:
+                raise TargetUnfocused("目标不在前台或焦点无法确认")
         if backend.modifier_flags() & _MODIFIER_MASK:
             raise KeyBusy("检测到用户按住 Ctrl/Shift/Alt/Option/Cmd，拒绝发键；请自行松开修饰键")
 
-    def _hold_key(self, backend: _MacFrameworks) -> None:
+    def _hold_key(self, backend: _MacFrameworks, *, background: Literal["allow", "only"] | None = None) -> None:
         deadline = time.monotonic() + self.hold_seconds
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(remaining, 0.01))
-            self._check_focus_and_modifiers(backend)
-        self._check_focus_and_modifiers(backend)
+            self._check_focus_and_modifiers(backend, background=background)
+        self._check_focus_and_modifiers(backend, background=background)
 
     def press(self, *, targeted: bool = False, cancelled=lambda: False,
               allow_app_system_event: bool = False,
-              on_submitted: Callable[[], None] | None = None) -> None:
+              on_submitted: Callable[[], None] | None = None,
+              background: Literal["allow", "only"] | None = None) -> None:
+        if background is not None and (
+            background not in ("allow", "only") or not targeted
+            or not isinstance(self.target, AppInfo) or self.target.launch_time is None
+        ):
+            raise MacError("后台按键必须定向发送给可核验的本机 WoW 进程")
         if isinstance(self.target, AppInfo) and not targeted and not allow_app_system_event:
             raise MacError("应用锁定只允许定向发键")
         with _keyboard_lock:
@@ -687,21 +730,22 @@ class MacKeyboard:
             post = (lambda event: backend.post_key_event_to_app(self.target.pid, event)) if targeted else backend.post_key_event
             down = up = None
             try:
-                self._check_ready(backend, targeted=targeted)
+                self._check_ready(backend, targeted=targeted, background=background)
                 down = backend.create_key_event(self._keycode, True)
                 up = backend.create_key_event(self._keycode, False)
                 # Creation/permission checks are not allowed to leave a stale focus decision.
-                self._check_ready(backend, targeted=targeted)
+                self._check_ready(backend, targeted=targeted, background=background)
                 if cancelled():
                     raise FocusError("已停止；未发送按键")
                 try:
                     post(down)
                     if on_submitted is not None:
                         on_submitted()
-                    self._hold_key(backend)
+                    self._hold_key(backend, background=background)
                 finally:
                     # Even a failed key-down call may already have reached the OS.
-                    post(up)
+                    if background is None or wow_target_is_running(self.target):
+                        post(up)
             except MacError:
                 raise
             except Exception as exc:
