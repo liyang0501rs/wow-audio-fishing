@@ -13,6 +13,7 @@ import re
 import sys
 import time
 from typing import Any
+from unicodedata import east_asian_width
 
 import numpy as np
 
@@ -123,7 +124,35 @@ def _countdown(seconds: float, stopped=lambda: False, *, consume=None, show=None
 
 
 def _monitor_line(text: str) -> None:
-    print(f"[{datetime.now():%H:%M:%S}] {text}", flush=True)
+    print(_monitor_text(text), flush=True)
+
+
+def _monitor_text(text: str) -> str:
+    return f"[{datetime.now():%H:%M:%S}] {text}"
+
+
+class _RunOutput:
+    """Keep transient action hints out of terminal history and redirected output."""
+
+    def __init__(self) -> None:
+        self._width = 0
+
+    def line(self, text: str, *, transient: bool = False) -> None:
+        if transient:
+            if not sys.stdout.isatty():
+                return
+            message = _monitor_text(text)
+            width = sum(2 if east_asian_width(ch) in ("W", "F") else 1 for ch in message)
+            print(message + " " * max(0, self._width - width), end="\r", flush=True)
+            self._width = width
+        else:
+            self.clear()
+            _monitor_line(text)
+
+    def clear(self) -> None:
+        if self._width:
+            print(" " * self._width, end="\r", flush=True)
+            self._width = 0
 
 
 def cmd_config(args: argparse.Namespace) -> int:
@@ -515,10 +544,11 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
     log = SessionLog(log_dir)
     path = log.path
     hotkeys = None
+    output = _RunOutput()
     mode = ("定向发键" if mac else "前台发键") if real_input else "模拟，不发键"
-    _monitor_line(f"{mode}｜日志：{path}")
+    output.line(f"{mode}｜日志：{path}")
     if args.hotkeys:
-        _monitor_line("F8 启停｜F9 退出")
+        output.line("F8 启停｜F9 退出")
 
     bite_score: float | None = None
 
@@ -527,19 +557,19 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
         log.write(event, **data)
         if event == "action":
             label = "抛竿" if data["action"] == "cast" else "收杆"
-            _monitor_line(label if real_input else "模拟" + label)
+            output.line(label if real_input else "模拟" + label, transient=True)
         elif event == "bite":
-            _monitor_line(f"咬钩 {data['score']:.2f}")
+            output.line(f"咬钩 {data['score']:.2f}")
         elif event == "near_miss":
-            _monitor_line(f"未达标 {data['score']:.2f}")
+            output.line(f"未达标 {data['score']:.2f}")
         elif event == "timeout":
-            _monitor_line("超时")
+            output.line("超时")
         elif event == "state" and data["state"] == "paused":
-            _monitor_line(f"暂停：{data.get('reason', '已暂停')}")
+            output.line(f"暂停：{data.get('reason', '已暂停')}")
         elif event == "focus":
             focused = data["focused"]
             listening = focused and data["state"] in ("settle", "listen", "reel_wait")
-            _monitor_line("原目标已回到前台，继续" if focused else "等待切回原目标；计时继续")
+            output.line("原目标已回到前台，继续" if focused else "等待切回原目标；计时继续")
             if not focused:
                 bite_score = None
             if show_button is not None:
@@ -549,7 +579,7 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                 hud.show(text if focused else "等待切回目标")
             return
         elif event == "summary":
-            _monitor_line(f"结束｜抛竿 {data['casts']}｜收杆 {data['reel_actions']}")
+            output.line(f"结束｜抛竿 {data['casts']}｜收杆 {data['reel_actions']}")
         # An action event follows a completed (or simulated) tap. A bite is not a reel.
         if show_button is not None:
             if event == "action":
@@ -644,12 +674,12 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                         if app is not None and app.pid == target.pid and desktop.wow_target_is_running(app):
                             target = app
                             background = True
-                            _monitor_line("本机 WoW 已锁定；切换到其他应用时继续钓鱼")
+                            output.line("本机 WoW 已锁定；切换到其他应用时继续钓鱼")
                 except Exception as exc:
                     target = None
                     target_problem = str(exc)
                     log.write("target_unavailable", detail=target_problem)
-                    _monitor_line("目标未确认｜仅监听，不发键")
+                    output.line("目标未确认｜仅监听，不发键")
             delay = 0.0
             if auto_start and show_button is None:
                 delay = cfg.input.start_delay_seconds
@@ -690,9 +720,9 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                 return 0
             if real_input:
                 keyboard = keyboard_type(target, key=cfg.input.action_key, hold_seconds=cfg.input.hold_seconds)
-            _monitor_line(f"目标：{target.app_name}｜采音：{source.name}")
+            output.line(f"目标：{target.app_name}｜采音：{source.name}")
             if real_input and not auto_start:
-                _monitor_line("切回目标窗口，按 F8 开始")
+                output.line("切回目标窗口，按 F8 开始")
             log.write("run_start", version=__version__, real_input=real_input,
                       target=vars(target), target_scope="app" if mac and isinstance(target, desktop.AppInfo) else "window",
                       audio_source=source.name, background=background, config=cfg.to_dict())
@@ -716,10 +746,13 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
         reason = controls.stop_reason
         controls.stop("会话已结束")
         try:
-            if hotkeys is not None:
-                hotkeys.stop()
+            output.clear()
         finally:
-            log.write("run_exit", phase=phase, reason=reason)
+            try:
+                if hotkeys is not None:
+                    hotkeys.stop()
+            finally:
+                log.write("run_exit", phase=phase, reason=reason)
     return 0
 
 

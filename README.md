@@ -91,7 +91,7 @@ Mac 本机 WoW 的后台钓鱼已验证于窗口保持打开、未最小化的�
 
 - 听不到或没有识别：用 `devices` 检查候选应用或回环设备，运行 `doctor` 测电平，或用 `listen --seconds 60` 只听、不发键。Mac 在游戏安静时可以正常首抛；如果整竿都没采到声音，会停止而不重抛。此时请检查游戏声音和 **UU Fishing Audio** 的系统音频录制权限。
 - 手按有效、程序没反应：Windows 检查游戏／远程窗口焦点及运行权限；Mac 检查实际启动工具的终端是否获准控制游戏或远程客户端。`test-key` 默认只预览，加 `--send` 才发键。
-- 日志：`logs/fishing.jsonl` 为滚动文件，上限 10 MB；`session_id` 区分运行。Windows 用 `Get-Content .\logs\fishing.jsonl -Wait -Tail 20`，Mac 用 `tail -F logs/fishing.jsonl`。日志和录音不应提交。
+- 日志：`logs/fishing.jsonl` 为滚动文件，上限 1 MB；超过上限时删除最旧的完整记录。`session_id` 区分运行。Windows 用 `Get-Content .\logs\fishing.jsonl -Wait -Tail 20`，Mac 用 `tail -F logs/fishing.jsonl`。日志和录音不应提交。
 - 源码位于 `uu_fishing/`，设置见 `config.toml`，`scripts/` 包含模板测试与 macOS 打包入口。仓库不提供编译好的 App。
 
 ## 来源与许可

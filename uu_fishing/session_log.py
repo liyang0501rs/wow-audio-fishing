@@ -18,7 +18,7 @@ except ImportError:
 
 
 LOG_NAME = "fishing.jsonl"
-MAX_BYTES = 10_000_000
+MAX_BYTES = 1_000_000
 _fallback_lock = Lock()
 
 
@@ -63,7 +63,7 @@ class SessionLog:
                     if size + len(line) <= MAX_BYTES:
                         current.write(line)
                         return
-                    # Reclaim a little extra to avoid rewriting 10 MB for each new line.
+                    # Reclaim a little extra so subsequent writes can append.
                     keep = min(MAX_BYTES - len(line), MAX_BYTES * 9 // 10)
                     start = max(0, size - keep)
                     if start:
