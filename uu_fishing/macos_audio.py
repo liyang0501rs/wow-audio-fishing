@@ -18,14 +18,10 @@ import time
 import numpy as np
 
 from .audio import AudioCancelled, AudioError, _Capture
+from .macos import GAME_APP_BUNDLES
 
 
 TAP_START_TIMEOUT = 45.0
-_APP_BUNDLES = {
-    "wow": "com.blizzard.worldofwarcraft",
-    "uu": "com.netease.uuremote",
-    "windows_app": "com.microsoft.rdc.macos",
-}
 _APP_NAME = "UU Fishing Audio"
 _APP_INFO = plistlib.dumps({
     "CFBundleExecutable": "audio-tap",
@@ -54,7 +50,7 @@ def list_capture_apps() -> list[CaptureApp]:
     from AppKit import NSRunningApplication
 
     return [CaptureApp(kind, int(app.processIdentifier()), str(app.localizedName() or kind))
-            for kind, bundle in _APP_BUNDLES.items()
+            for kind, bundle in GAME_APP_BUNDLES.items()
             for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle)
             if not app.isTerminated()]
 

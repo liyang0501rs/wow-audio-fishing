@@ -105,6 +105,25 @@ def _focused_target(cfg: AppConfig):
     return target
 
 
+def _gui_target(cfg: AppConfig):
+    desktop = _desktop_backend()
+    if sys.platform == "darwin":
+        app = desktop.frontmost_app_info()
+        if (app is None or cfg.target.app_contains.casefold() not in app.app_name.casefold()
+                or not desktop.game_app_is_running(app, cfg.audio.macos_app)):
+            raise RuntimeError("请切到本机 WoW 或符合配置的远程客户端")
+        if cfg.target.title_contains and _focused_target(cfg).pid != app.pid:
+            raise RuntimeError("前台窗口与选中的游戏进程不一致")
+        return app
+
+    window = _focused_target(cfg)
+    known = {"wow.exe", "wowclassic.exe", "gameviewer.exe", "uuremote.exe", "mstsc.exe", "msrdc.exe"}
+    if (window.pid == os.getpid() or (window.app_name.casefold() not in known
+                                    and not (cfg.target.app_contains.strip() or cfg.target.title_contains.strip()))):
+        raise RuntimeError("请切到 WoW 或远程游戏窗口；其他客户端请设置目标筛选")
+    return window
+
+
 def _countdown(seconds: float, stopped=lambda: False, *, consume=None, show=None) -> bool:
     end = time.monotonic() + seconds
     announced = None
@@ -488,41 +507,7 @@ def cmd_test_background_key(args: argparse.Namespace) -> int:
     return 0
 
 
-def _listen_without_target(source, detector, controls, emit) -> None:
-    """Keep the start button session useful, without simulating or sending any key."""
-    from .engine import Stats
-
-    monitor = NearMissMonitor()
-    stats = Stats()
-    started = time.monotonic()
-
-    def report_miss(peak) -> None:
-        if peak is not None:
-            emit("near_miss", dict(state="listen", clip=peak.clip, score=peak.score,
-                                   threshold=peak.threshold))
-
-    try:
-        while not controls.stop_event.is_set():
-            chunk = source.read()
-            if controls.stop_event.is_set():
-                break
-            events = detector.feed(chunk)
-            if events:
-                monitor.discard()
-                detector.take_peaks()
-                for event in events:
-                    stats.bite_events += 1
-                    emit("bite", dict(state="listen", clip=event.clip, score=float(event.score)))
-            else:
-                report_miss(monitor.observe(time.monotonic(), detector))
-    finally:
-        report_miss(monitor.finish(time.monotonic()))
-        stats.elapsed_seconds = time.monotonic() - started
-        stats.stop_reason = controls.stop_reason or "监听中止"
-        emit("summary", dict(state="stopped", **vars(stats)))
-
-
-def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int:
+def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select_gui_target=None) -> int:
     from .audio import AudioCancelled
     from .engine import ActionBlocked, Controls, FishingEngine, FocusLost, InputDeferred
     desktop = _desktop_backend()
@@ -539,14 +524,11 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
     if controls is None:
         controls = Controls(paused=real_input and not auto_start)
     keyboard = None  # Without --enable-input no keyboard backend is used.
-    target_problem = None
     log_dir = getattr(args, "log_dir", None) or PROJECT_ROOT / "logs"
     log = SessionLog(log_dir)
     path = log.path
     hotkeys = None
     output = _RunOutput()
-    mode = ("定向发键" if mac else "前台发键") if real_input else "模拟，不发键"
-    output.line(f"{mode}｜日志：{path}")
     if args.hotkeys:
         output.line("F8 启停｜F9 退出")
 
@@ -579,7 +561,8 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                 hud.show(text if focused else "等待切回目标")
             return
         elif event == "summary":
-            output.line(f"结束｜抛竿 {data['casts']}｜收杆 {data['reel_actions']}")
+            output.clear()
+            print(f"结束 {data['reel_actions']}", flush=True)
         # An action event follows a completed (or simulated) tap. A bite is not a reel.
         if show_button is not None:
             if event == "action":
@@ -629,13 +612,14 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
             except desktop.FocusError as exc:
                 raise ActionBlocked(str(exc)) from exc
 
+    def original_target_running() -> bool:
+        return (desktop.game_app_is_running(target) if mac else desktop.window_is_running(target))
+
     def target_ready() -> bool:
-        if not background:
-            return desktop.is_focused(target)
-        if desktop.wow_target_is_running(target):
-            return True
-        controls.stop("原 WoW 进程已退出或更换；请重新启动后台会话")
-        return False
+        if show_button is not None and not original_target_running():
+            controls.stop("原游戏或远程客户端已关闭；请重开工具")
+            return False
+        return background or desktop.is_focused(target)
 
     phase = "F8/F9 热键"
     try:
@@ -656,30 +640,16 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                 from .overlay import StatusOverlay
                 hud = stack.enter_context(StatusOverlay())
             if show_button is not None and select_at_deadline:
-                phase = "锁定前台目标"
+                phase = "锁定目标"
                 try:
-                    if not mac or cfg.target.title_contains:
-                        target = _focused_target(cfg)
-                    else:
-                        front = desktop.frontmost_app_info()
-                        if front is None:
-                            raise RuntimeError("无法确认前台应用")
-                        if cfg.target.app_contains.casefold() not in front.app_name.casefold():
-                            raise RuntimeError("前台应用不符合筛选条件")
-                        target = front
-                    if target.pid == os.getpid():
-                        raise RuntimeError("浮窗不是游戏目标，请切回游戏再重新启动")
-                    if mac and real_input and not os.environ.get("SSH_CONNECTION"):
-                        app = target if isinstance(target, desktop.AppInfo) else desktop.frontmost_app_info()
-                        if app is not None and app.pid == target.pid and desktop.wow_target_is_running(app):
-                            target = app
-                            background = True
-                            output.line("本机 WoW 已锁定；切换到其他应用时继续钓鱼")
-                except Exception as exc:
-                    target = None
-                    target_problem = str(exc)
-                    log.write("target_unavailable", detail=target_problem)
-                    output.line("目标未确认｜仅监听，不发键")
+                    select = _gui_target if select_gui_target is None else select_gui_target
+                    target = select(cfg)
+                    if not original_target_running():
+                        raise RuntimeError("原游戏或远程客户端已关闭；请重开工具")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    log.write("target_unavailable", detail=str(exc))
+                    raise
+                background = mac and real_input and not os.environ.get("SSH_CONNECTION")
             delay = 0.0
             if auto_start and show_button is None:
                 delay = cfg.input.start_delay_seconds
@@ -706,21 +676,14 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None) -> int
                                   show=hud.show if hud is not None else None):
                     return 0
             phase = "锁定前台窗口"
-            if target is None and target_problem is None:
+            if target is None:
                 target = _focused_target(cfg)
             if controls.stop_event.is_set():
                 return 0
             source.flush()  # Never pass preflight/countdown audio to the detector.
-            if target is None:
-                log.write("run_start", version=__version__, real_input=False, target=None,
-                          target_scope="listen_only", audio_source=source.name, config=cfg.to_dict())
-                phase = "仅监听"
-                _listen_without_target(source, detector, controls, emit)
-                phase = "关闭音频和状态条"
-                return 0
             if real_input:
                 keyboard = keyboard_type(target, key=cfg.input.action_key, hold_seconds=cfg.input.hold_seconds)
-            output.line(f"目标：{target.app_name}｜采音：{source.name}")
+            print(target.app_name, flush=True)
             if real_input and not auto_start:
                 output.line("切回目标窗口，按 F8 开始")
             log.write("run_start", version=__version__, real_input=real_input,
@@ -764,13 +727,26 @@ def cmd_gui(args: argparse.Namespace) -> int:
     else:
         raise RuntimeError("浮窗仅支持 macOS 和 Windows")
 
+    cfg = _cfg(args)
+    try:
+        locked_target = _gui_target(cfg)
+    except (OSError, RuntimeError):
+        # Launching from a terminal commonly means no game is frontmost yet.
+        locked_target = None
+
+    def select_target(cfg):
+        nonlocal locked_target
+        if locked_target is None:
+            locked_target = _gui_target(cfg)
+        return locked_target
+
     def run_session(controls, show):
         # The button click is the opt-in; merely starting `gui` opens no device.
         run_args = argparse.Namespace(config=args.config, window_id=None,
                                       log_dir=getattr(args, "log_dir", None),
                                       enable_input=True, targeted=True, auto_start=True,
                                       hotkeys=False, minutes=0.0, max_reels=getattr(args, "max_reels", 0))
-        cmd_run(run_args, controls=controls, show_button=show)
+        cmd_run(run_args, controls=controls, show_button=show, select_gui_target=select_target)
 
     run_button_ui(run_session)
     return 0

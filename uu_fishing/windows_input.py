@@ -148,6 +148,10 @@ def is_focused(target: WindowInfo) -> bool:
             and bool(api.visible(handle)) and not api.minimized(handle))
 
 
+def window_is_running(target: WindowInfo) -> bool:
+    return _pid(target.window_id) == target.pid
+
+
 _SCANS = {
     **dict(zip("1234567890-=", range(0x02, 0x0E))),
     **dict(zip("qwertyuiop[]", range(0x10, 0x1C))),

@@ -1,4 +1,4 @@
-"""Metadata-only macOS windows and fail-closed, foreground Quartz key presses.
+"""Metadata-only macOS windows and verified, targeted Quartz key presses.
 
 No local game process, image capture or application activation. AppKit is loaded lazily for frontmost-app queries.
 Window titles can be unavailable without additional OS permissions: in that case
@@ -80,7 +80,11 @@ class AppInfo:
     launch_time: float | None = None
 
 
-_WOW_BUNDLE = "com.blizzard.worldofwarcraft"
+GAME_APP_BUNDLES = {
+    "wow": "com.blizzard.worldofwarcraft",
+    "uu": "com.netease.uuremote",
+    "windows_app": "com.microsoft.rdc.macos",
+}
 
 
 def _app_info(app) -> AppInfo | None:
@@ -105,21 +109,24 @@ def local_wow_target() -> AppInfo:
     """Select a single verified native WoW process."""
     from AppKit import NSRunningApplication
 
-    apps = [_app_info(app) for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_(_WOW_BUNDLE)]
+    apps = [_app_info(app) for app in
+            NSRunningApplication.runningApplicationsWithBundleIdentifier_(GAME_APP_BUNDLES["wow"])]
     running = [app for app in apps if app is not None]
     if len(running) != 1 or running[0].launch_time is None:
         raise MacError("未找到可唯一核验的本机 WoW；请打开一个 WoW 实例后重试")
     return running[0]
 
 
-def wow_target_is_running(target: AppInfo | WindowInfo) -> bool:
+def game_app_is_running(target: AppInfo | WindowInfo, kind: str = "auto") -> bool:
     if not isinstance(target, AppInfo) or target.launch_time is None:
         return False
     from AppKit import NSRunningApplication
 
     app = NSRunningApplication.runningApplicationWithProcessIdentifier_(target.pid)
-    return (app is not None and app.bundleIdentifier() == _WOW_BUNDLE
-            and _app_info(app) == target)
+    if app is None or _app_info(app) != target:
+        return False
+    bundle = app.bundleIdentifier()
+    return bundle in GAME_APP_BUNDLES.values() if kind == "auto" else bundle == GAME_APP_BUNDLES[kind]
 
 
 def _app_is_focused(target: AppInfo) -> bool:
@@ -636,7 +643,7 @@ def input_monitoring_status(request: bool = False) -> tuple[bool, str]:
 
 
 class MacKeyboard:
-    """Press a physical key while frontmost or in a verified native WoW process.
+    """Press a physical key while frontmost or in a verified game/client process.
 
     Quartz cannot atomically lock user focus and post an event. We check again
     immediately before key-down and poll during the hold; any observed change
@@ -684,8 +691,9 @@ class MacKeyboard:
     def _check_focus_and_modifiers(self, backend: _MacFrameworks, *,
                                    background: Literal["allow", "only"] | None = None) -> None:
         if background is not None:
-            if not wow_target_is_running(self.target):
-                raise FocusError("原 WoW 进程已退出或更换")
+            kind = "wow" if background == "only" else "auto"
+            if not game_app_is_running(self.target, kind):
+                raise FocusError("原游戏或远程客户端进程已退出或更换")
             if background == "only":
                 front = frontmost_app_info()
                 if front is None or front.pid == self.target.pid:
@@ -719,7 +727,7 @@ class MacKeyboard:
             background not in ("allow", "only") or not targeted
             or not isinstance(self.target, AppInfo) or self.target.launch_time is None
         ):
-            raise MacError("后台按键必须定向发送给可核验的本机 WoW 进程")
+            raise MacError("后台按键必须定向发送给可核验的游戏或远程客户端进程")
         if isinstance(self.target, AppInfo) and not targeted and not allow_app_system_event:
             raise MacError("应用锁定只允许定向发键")
         with _keyboard_lock:
@@ -744,7 +752,7 @@ class MacKeyboard:
                     self._hold_key(backend, background=background)
                 finally:
                     # Even a failed key-down call may already have reached the OS.
-                    if background is None or wow_target_is_running(self.target):
+                    if background is None or game_app_is_running(self.target):
                         post(up)
             except MacError:
                 raise
