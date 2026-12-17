@@ -23,6 +23,9 @@ from .monitor import NearMissMonitor
 from .session_log import SessionLog
 
 
+_TARGET_GRACE_SECONDS = 3.0
+
+
 def _cfg(args: argparse.Namespace) -> AppConfig:
     cfg = load_config(args.config)
     if getattr(args, "action_key", None) is not None:
@@ -553,7 +556,10 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
         elif event == "focus":
             focused = data["focused"]
             listening = focused and data["state"] in ("settle", "listen", "reel_wait")
-            output.line("原目标已回到前台，继续" if focused else "等待切回原目标；计时继续")
+            if background:
+                output.line("已重新核验原目标，继续" if focused else "等待重新核验原目标")
+            else:
+                output.line("原目标已回到前台，继续" if focused else "等待切回原目标；计时继续")
             if not focused:
                 bite_score = None
             if show_button is not None:
@@ -614,11 +620,32 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
             except desktop.FocusError as exc:
                 raise ActionBlocked(str(exc)) from exc
 
-    def original_target_running() -> bool:
-        return (desktop.game_app_is_running(target) if mac else desktop.window_is_running(target))
+    failed_since: float | None = None
+
+    def record_target_check(stage: str, issue: str | None) -> None:
+        nonlocal failed_since
+        if issue is None and failed_since is None:
+            return
+        now = time.monotonic()
+        if failed_since is None:
+            failed_since = now
+        elapsed = now - failed_since
+        if issue is None:
+            failed_since = None
+            log.write("target_recovered", stage=stage, pid=target.pid, elapsed_seconds=elapsed)
+            return
+        if elapsed >= _TARGET_GRACE_SECONDS and not controls.stop_event.is_set():
+            controls.stop(f"连续 {_TARGET_GRACE_SECONDS:g} 秒无法核验原目标：{issue}")
+        log.write("target_check_failed", stage=stage, pid=target.pid, detail=issue,
+                  elapsed_seconds=elapsed)
 
     def target_ready() -> bool:
-        if show_button is not None and not original_target_running():
+        if show_button is not None and mac:
+            issue = desktop.game_app_issue(target)
+            record_target_check("loop", issue)
+            if issue is not None:
+                return False
+        elif show_button is not None and not desktop.window_is_running(target):
             controls.stop("原游戏或远程客户端已关闭；请重开工具")
             return False
         return background or desktop.is_focused(target)
@@ -646,7 +673,11 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
                 try:
                     select = _gui_target if select_gui_target is None else select_gui_target
                     target = select(cfg)
-                    if not original_target_running():
+                    if mac:
+                        issue = desktop.game_app_issue(target)
+                        if issue is not None:
+                            raise RuntimeError(f"无法核验原目标：{issue}")
+                    elif not desktop.window_is_running(target):
                         raise RuntimeError("原游戏或远程客户端已关闭；请重开工具")
                 except (OSError, RuntimeError, ValueError) as exc:
                     log.write("target_unavailable", detail=str(exc))
@@ -684,7 +715,9 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
                 return 0
             source.flush()  # Never pass preflight/countdown audio to the detector.
             if real_input:
-                keyboard = keyboard_type(target, key=cfg.input.action_key, hold_seconds=cfg.input.hold_seconds)
+                options = {"on_target_check": record_target_check} if background else {}
+                keyboard = keyboard_type(target, key=cfg.input.action_key,
+                                         hold_seconds=cfg.input.hold_seconds, **options)
             print(target.app_name, flush=True)
             if real_input and not auto_start:
                 output.line("切回目标窗口，按 F8 开始")

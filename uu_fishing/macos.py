@@ -117,16 +117,39 @@ def local_wow_target() -> AppInfo:
     return running[0]
 
 
-def game_app_is_running(target: AppInfo | WindowInfo, kind: str = "auto") -> bool:
+def game_app_issue(target: AppInfo | WindowInfo, kind: str = "auto") -> str | None:
+    """Return the failed identity check, or None only for a verified original app."""
     if not isinstance(target, AppInfo) or target.launch_time is None:
-        return False
-    from AppKit import NSRunningApplication
+        return "原目标缺少应用身份或启动时间"
+    try:
+        from AppKit import NSRunningApplication
 
-    app = NSRunningApplication.runningApplicationWithProcessIdentifier_(target.pid)
-    if app is None or _app_info(app) != target:
-        return False
-    bundle = app.bundleIdentifier()
-    return bundle in GAME_APP_BUNDLES.values() if kind == "auto" else bundle == GAME_APP_BUNDLES[kind]
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(target.pid)
+        if app is None:
+            return "系统未查到该 PID 的应用"
+        current = _app_info(app)
+        if current is None:
+            return "系统报告应用已终止" if app.isTerminated() else "无法取得有效进程编号"
+        if current != target:
+            return "；".join(
+                f"{label}不匹配：预期 {expected!r}，实际 {actual!r}"
+                for label, expected, actual in (
+                    ("PID", target.pid, current.pid),
+                    ("应用名", target.app_name, current.app_name),
+                    ("启动时间", target.launch_time, current.launch_time),
+                ) if expected != actual
+            )
+        bundle = app.bundleIdentifier()
+        allowed = GAME_APP_BUNDLES.values() if kind == "auto" else (GAME_APP_BUNDLES[kind],)
+        if bundle not in allowed:
+            return f"应用标识不匹配：预期 {kind}，实际 {bundle!r}"
+    except Exception as exc:
+        return f"查询应用异常：{type(exc).__name__}: {exc}"
+    return None
+
+
+def game_app_is_running(target: AppInfo | WindowInfo, kind: str = "auto") -> bool:
+    return game_app_issue(target, kind) is None
 
 
 def _app_is_focused(target: AppInfo) -> bool:
@@ -651,7 +674,8 @@ class MacKeyboard:
     avoid leaving our key held. No background-delivery guarantee is made.
     """
 
-    def __init__(self, target: WindowInfo | AppInfo, key: str = "`", hold_seconds: float = 0.06) -> None:
+    def __init__(self, target: WindowInfo | AppInfo, key: str = "`", hold_seconds: float = 0.06,
+                 *, on_target_check: Callable[[str, str | None], None] | None = None) -> None:
         if not isinstance(target, (WindowInfo, AppInfo)) or type(target.pid) is not int or target.pid <= 0:
             raise ValueError("目标应用无有效进程编号")
         if isinstance(target, WindowInfo) and (type(target.window_id) is not int or target.window_id <= 0):
@@ -674,6 +698,13 @@ class MacKeyboard:
         self.key = name
         self.hold_seconds = hold
         self._keycode = _KEYCODES[name]
+        self._on_target_check = on_target_check
+
+    def _target_verified(self, stage: str, kind: str = "auto") -> bool:
+        issue = game_app_issue(self.target, kind)
+        if self._on_target_check is not None:
+            self._on_target_check(stage, issue)
+        return issue is None
 
     def _check_ready(self, backend: _MacFrameworks, *, targeted: bool = False,
                      background: Literal["allow", "only"] | None = None) -> None:
@@ -692,8 +723,8 @@ class MacKeyboard:
                                    background: Literal["allow", "only"] | None = None) -> None:
         if background is not None:
             kind = "wow" if background == "only" else "auto"
-            if not game_app_is_running(self.target, kind):
-                raise FocusError("原游戏或远程客户端进程已退出或更换")
+            if not self._target_verified("key_check", kind):
+                raise TargetUnfocused("暂时无法核验原游戏或远程客户端")
             if background == "only":
                 front = frontmost_app_info()
                 if front is None or front.pid == self.target.pid:
@@ -752,7 +783,7 @@ class MacKeyboard:
                     self._hold_key(backend, background=background)
                 finally:
                     # Even a failed key-down call may already have reached the OS.
-                    if background is None or game_app_is_running(self.target):
+                    if background is None or self._target_verified("key_up"):
                         post(up)
             except MacError:
                 raise
