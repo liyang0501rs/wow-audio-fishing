@@ -25,6 +25,8 @@ from .session_log import SessionLog
 
 def _cfg(args: argparse.Namespace) -> AppConfig:
     cfg = load_config(args.config)
+    if getattr(args, "action_key", None) is not None:
+        cfg = replace(cfg, input=replace(cfg.input, action_key=args.action_key))
     if getattr(args, "threshold", None) is not None:
         cfg = replace(cfg, detector=replace(cfg.detector, threshold=args.threshold))
     limits = cfg.limits
@@ -740,9 +742,9 @@ def cmd_gui(args: argparse.Namespace) -> int:
             locked_target = _gui_target(cfg)
         return locked_target
 
-    def run_session(controls, show):
+    def run_session(controls, show, action_key):
         # The button click is the opt-in; merely starting `gui` opens no device.
-        run_args = argparse.Namespace(config=args.config, window_id=None,
+        run_args = argparse.Namespace(config=args.config, window_id=None, action_key=action_key,
                                       log_dir=getattr(args, "log_dir", None),
                                       enable_input=True, targeted=True, auto_start=True,
                                       hotkeys=False, minutes=0.0, max_reels=getattr(args, "max_reels", 0))

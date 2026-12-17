@@ -16,7 +16,7 @@ class ButtonUpdate(Protocol):
                  reeled: bool = False) -> None: ...
 
 
-_RunSession = Callable[[Controls, ButtonUpdate], None]
+_RunSession = Callable[[Controls, ButtonUpdate, str], None]
 _ButtonDisplay = tuple[str, str, str]  # background, text, text color
 _ACTIVE_COLORS = ("orange", "green")
 _SCORE_INTERVAL = 0.2
@@ -59,20 +59,20 @@ class _ButtonGesture:
 
 
 class _Session:
-    def __init__(self, run_session: _RunSession) -> None:
+    def __init__(self, run_session: _RunSession, action_key: str) -> None:
         self.controls = Controls(paused=False)
         self._lock = threading.Lock()
         self._color = "orange"
         self._peak: float | None = None
         self._reel_score: float | None = None
         self._reels = 0
-        self.worker = threading.Thread(target=self._run, args=(run_session,),
+        self.worker = threading.Thread(target=self._run, args=(run_session, action_key),
                                        name="uu-fishing-session", daemon=False)
 
-    def _run(self, run_session: _RunSession) -> None:
+    def _run(self, run_session: _RunSession, action_key: str) -> None:
         try:
             if not self.controls.stop_event.is_set():
-                run_session(self.controls, self.show)
+                run_session(self.controls, self.show, action_key)
         except BaseException as exc:
             print(f"钓鱼运行失败：{exc}", file=sys.stderr)
 
@@ -106,12 +106,28 @@ class _ButtonController:
 
     def __init__(self, run_session: _RunSession) -> None:
         self._run_session = run_session
+        self.action_key: str | None = None
+        self.pending_key: str | None = None
         self._session: _Session | None = None
         self._color = "red"
         self._reels = 0  # Completed sessions, until the GUI process exits.
         self._score_text = ""
         self._next_score_at = 0.0
         self.exit_requested = False
+
+    def record_key(self, key: str | None, *, down: bool, modified: bool, repeat: bool) -> bool:
+        """Wait for the matching release before returning keyboard focus."""
+        if self.action_key is not None or key is None:
+            return False
+        if down:
+            if not repeat and not modified:
+                self.pending_key = key
+        elif key == self.pending_key:
+            self.pending_key = None
+            if not modified:
+                self.action_key = key
+                return True
+        return False
 
     def _retire_session(self) -> None:
         if self._session is not None:
@@ -120,7 +136,7 @@ class _ButtonController:
             self._session = None
 
     def click(self) -> _ButtonDisplay:
-        if self.exit_requested:
+        if self.exit_requested or self.action_key is None:
             return self.poll()
         if self._color in _ACTIVE_COLORS:
             # Honor the displayed stop action even if the worker just finished.
@@ -131,7 +147,7 @@ class _ButtonController:
         if self._session is not None and self._session.worker.is_alive():
             return self.poll()  # Previous resources are still in use.
         self._retire_session()
-        self._session = _Session(self._run_session)
+        self._session = _Session(self._run_session, self.action_key)
         try:
             self._session.worker.start()
         except RuntimeError as exc:
@@ -143,6 +159,8 @@ class _ButtonController:
         return self.poll()
 
     def poll(self) -> _ButtonDisplay:
+        if self.action_key is None:
+            return "red", "按键", "white"
         session = self._session
         active_reels = 0
         reel_score = None
@@ -186,6 +204,17 @@ class _ButtonController:
 
 
 @cache
+def _panel_class(ak):
+    class UUFishingPanel(ak.NSPanel):
+        recording = True
+
+        def canBecomeKeyWindow(self):
+            return self.recording
+
+    return UUFishingPanel
+
+
+@cache
 def _button_class(ak, objc):
     # ObjC class names are process-global. Reuse the class for subsequent panels.
     class UUFishingColorButton(ak.NSButton):
@@ -197,6 +226,8 @@ def _button_class(ak, objc):
 
         def mouseDown_(self, event):
             panel = self.window()
+            if panel.recording:
+                panel.makeKeyWindow()
             point = panel.convertPointToScreen_(event.locationInWindow())
             origin = panel.frame().origin
             self._gesture.press(point.x, point.y, origin.x, origin.y)
@@ -270,7 +301,7 @@ def _make_panel(ak, objc, controller: _ButtonController):
     rect = screen.visibleFrame()
     size = _BUTTON_SIZE
     frame = (_button_position(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height), (size, size))
-    panel = ak.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+    panel = _panel_class(ak).alloc().initWithContentRect_styleMask_backing_defer_(
         frame, ak.NSWindowStyleMaskBorderless | ak.NSWindowStyleMaskNonactivatingPanel,
         ak.NSBackingStoreBuffered, False,
     )
@@ -300,7 +331,7 @@ def _make_panel(ak, objc, controller: _ButtonController):
 
 
 def run_button_ui(run_session: _RunSession) -> None:
-    """Run macOS AppKit on the main thread; call run_session(controls, show) on clicks.
+    """Run AppKit on the main thread; call run_session(controls, show, key) on clicks.
 
     The callback must return after controls.stop_event is set, including resource cleanup.
     The worker publishes color, score and completed reel actions; red is managed by the UI.
@@ -312,7 +343,9 @@ def run_button_ui(run_session: _RunSession) -> None:
         raise RuntimeError("原生启停按钮必须在主线程运行")
     import AppKit as ak
     import objc
+    from .macos import _KEYCODES, _MODIFIER_MASK
 
+    keys = {code: name for name, code in _KEYCODES.items()}
     controller = _ButtonController(run_session)
     interrupted = False
 
@@ -330,7 +363,8 @@ def run_button_ui(run_session: _RunSession) -> None:
                 raise RuntimeError("无法设置不占用 Dock 的按钮应用策略")
             app.finishLaunching()
             panel, button = _make_panel(ak, objc, controller)
-            panel.orderFrontRegardless()  # No makeKey*, activate*, or focus transfer.
+            panel.orderFrontRegardless()
+            panel.makeKeyWindow()
         while not interrupted and not controller.exit_requested:
             with objc.autorelease_pool():
                 event = app.nextEventMatchingMask_untilDate_inMode_dequeue_(
@@ -339,7 +373,21 @@ def run_button_ui(run_session: _RunSession) -> None:
                 )
                 if interrupted:
                     break
-                if event is not None:
+                if panel.recording and not panel.isKeyWindow():
+                    controller.pending_key = None
+                if (event is not None and panel.recording
+                        and event.type() in (ak.NSEventTypeKeyDown, ak.NSEventTypeKeyUp)
+                        and event.window() == panel):
+                    key = keys.get(event.keyCode())
+                    flags = event.modifierFlags() & _MODIFIER_MASK
+                    if key == "c" and flags == ak.NSEventModifierFlagControl:
+                        interrupted = True
+                    elif controller.record_key(key, down=event.type() == ak.NSEventTypeKeyDown,
+                                               modified=bool(flags), repeat=event.isARepeat()):
+                        panel.orderOut_(None)
+                        panel.recording = False
+                        panel.orderFrontRegardless()
+                elif event is not None:
                     app.sendEvent_(event)
                 button.render(controller.poll())
                 app.updateWindows()

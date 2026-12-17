@@ -59,7 +59,7 @@ class TimingConfig:
 class LimitsConfig:
     max_reels: int = 0
     duration_minutes: float = 0.0
-    max_consecutive_timeouts: int = 3
+    max_consecutive_timeouts: int = 10
     silence_timeout_seconds: float = 60.0
 
 

@@ -17,17 +17,17 @@ use_builtin = false
 templates_dir = "user_templates"
 
 [target]
-app_contains = ""             # 留空时，GUI 在点击开始后锁定当前前台应用。
+app_contains = ""             # 浮窗启动时尝试锁定前台游戏或客户端；未锁定则在点开始时重试。
 title_contains = ""
 
 [input]
-action_key = '`'              # 物理反引号键（Mac ANSI 0x32）；可用 backtick / grave 别名。
+action_key = '`'              # 命令行用键；浮窗每次启动时单独录入，不写回配置。
 hold_seconds = 0.06
-start_delay_seconds = 0.0     # 0=不等待；test-key / --auto-start 的倒计时秒数。
+start_delay_seconds = 0.0     # 浮窗不倒计时。Windows 命令行真实发键时，0 默认回退到 3 秒。
 
 [timing]
 settle_seconds = 1.8          # 抛竿后屏蔽入水音效，再清空旧音频开始监听。
-bite_timeout_seconds = 31.0   # 每竿等待咬钩的总时长；按实际游戏版本调整。
+bite_timeout_seconds = 31.0   # 入水屏蔽期结束后的监听时长，不含 settle_seconds。
 reel_delay_seconds = 0.0      # 0=识别到咬钩的同一块音频立即收杆。
 loot_wait_seconds = 1.0       # 收杆按键完成后至少等待这段时间再抛下一竿。
 retry_wait_seconds = 1.0
@@ -35,5 +35,5 @@ retry_wait_seconds = 1.0
 [limits]
 max_reels = 0                # 0=不按收杆动作次数限制；动作不代表已获得物品。
 duration_minutes = 0.0       # 0=不按时长限制。
-max_consecutive_timeouts = 3 # 连续超时暂停，不无限盲按；F8重新开始。
+max_consecutive_timeouts = 10 # 连续超时达到上限时暂停；浮窗回到红灯，点击重新开始。
 silence_timeout_seconds = 60.0 # 连续近静音暂停；0=关闭。不能据此判断UU是否断线。

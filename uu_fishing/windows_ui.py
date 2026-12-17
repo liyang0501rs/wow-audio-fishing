@@ -8,7 +8,7 @@ import threading
 import time
 
 from .button_ui import _BUTTON_SIZE, _FONT_FACE, _FONT_SIZE, _ButtonController, _ButtonGesture, _RunSession, _button_position
-from .windows_input import _bind
+from .windows_input import _MODIFIERS, _SCANS, _bind
 
 
 class _Paint(c.Structure):
@@ -53,6 +53,10 @@ def _run_window(controller: _ButtonController) -> None:
     screen_area = _bind(user, "SystemParametersInfoW", w.BOOL, w.UINT, w.UINT, c.POINTER(w.RECT), w.UINT)
     cursor_pos = _bind(user, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
     key_state = _bind(user, "GetAsyncKeyState", c.c_short, c.c_int)
+    key_pressed = _bind(user, "GetKeyState", c.c_short, c.c_int)
+    foreground = _bind(user, "GetForegroundWindow", w.HWND)
+    activate = _bind(user, "SetForegroundWindow", w.BOOL, w.HWND)
+    keys = {scan: name for name, scan in _SCANS.items()}
     get_rect = _bind(user, "GetWindowRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
     capture = _bind(user, "SetCapture", w.HWND, w.HWND)
     release_capture = _bind(user, "ReleaseCapture", w.BOOL)
@@ -114,9 +118,30 @@ def _run_window(controller: _ButtonController) -> None:
 
     @wnd_proc
     def handle(hwnd, message, wp, lp):
-        nonlocal done, failure, right_double
+        nonlocal done, failure, right_double, interrupted, previous_window
         try:
+            if controller.action_key is None:
+                if message == 0x0008:  # WM_KILLFOCUS
+                    controller.pending_key = None
+                if message == 0x0007 and wp:  # WM_SETFOCUS
+                    previous_window = wp
+                if message in (0x0100, 0x0101):  # WM_KEYDOWN / WM_KEYUP
+                    scan = (lp >> 16) & 0xff
+                    if lp & (1 << 24):
+                        scan |= 0xe000
+                    if wp == ord("C") and key_pressed(0x11) & 0x8000:
+                        interrupted = True
+                    elif controller.record_key(keys.get(scan), down=message == 0x0100,
+                                               modified=any(key_pressed(k) & 0x8000 for k in _MODIFIERS),
+                                               repeat=bool(lp & (1 << 30))):
+                        render(hwnd, controller.poll())
+                        if previous_window and foreground() == hwnd:
+                            activate(previous_window)
+                    return 0
             if message == 0x0021:  # WM_MOUSEACTIVATE: receive the click without taking focus.
+                if controller.action_key is None:
+                    previous_window = foreground()
+                    activate(hwnd)
                 return 3
             if message == 0x000F:
                 paint(hwnd)
@@ -177,6 +202,7 @@ def _run_window(controller: _ButtonController) -> None:
     if not register(c.byref(WindowClass(0x0008, handle, 0, 0, instance, None, arrow, None, None, class_name))):
         raise c.WinError(c.get_last_error())
     hwnd = None
+    previous_window = foreground()
     previous_handler = signal.signal(signal.SIGINT, interrupt)
     try:
         # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW; show separately with SWP_NOACTIVATE.
@@ -184,6 +210,7 @@ def _run_window(controller: _ButtonController) -> None:
                       x, y, size, size, None, None, instance, None)
         if not hwnd or not place(hwnd, w.HWND(-1), x, y, size, size, 0x0050):
             raise c.WinError(c.get_last_error())
+        activate(hwnd)  # Take keyboard focus only for the initial binding.
         message = w.MSG()
         while not done and not interrupted:
             while not done and peek(c.byref(message), None, 0, 0, 1):
