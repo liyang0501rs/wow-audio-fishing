@@ -1,4 +1,4 @@
-"""Windows foreground-window verification and physical keyboard input."""
+"""Windows foreground-window verification and keyboard/mouse input."""
 from __future__ import annotations
 
 import ctypes as c
@@ -73,6 +73,11 @@ class _WinAPI:
         self.enum_proc = enum_proc
         self.enumerate = _bind(user, "EnumWindows", w.BOOL, enum_proc, w.LPARAM)
         self.foreground = _bind(user, "GetForegroundWindow", w.HWND)
+        self.cursor = _bind(user, "GetCursorPos", w.BOOL, c.POINTER(w.POINT))
+        self.at_point = _bind(user, "WindowFromPoint", w.HWND, w.POINT)
+        self.root = _bind(user, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        self.to_client = _bind(user, "ScreenToClient", w.BOOL, w.HWND, c.POINTER(w.POINT))
+        self.client_rect = _bind(user, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
         self.visible = _bind(user, "IsWindowVisible", w.BOOL, w.HWND)
         self.minimized = _bind(user, "IsIconic", w.BOOL, w.HWND)
         self.window_pid = _bind(user, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
@@ -166,7 +171,44 @@ _SCANS = {
 }
 _ALIASES = {"backtick": "`", "grave": "`", "esc": "escape", "return": "enter"}
 _MODIFIERS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, Windows keys
+# Virtual key, MOUSEEVENTF down/up flags, mouseData.
+_MOUSE = {
+    "mouse3": (0x04, 0x0020, 0x0040, 0),
+    "mouse4": (0x05, 0x0080, 0x0100, 1),
+    "mouse5": (0x06, 0x0080, 0x0100, 2),
+    "wheel_up": (0, 0x0800, 0, 120),
+    "wheel_down": (0, 0x0800, 0, -120),
+}
 _key_lock = threading.Lock()
+
+
+def _pointer_on_target(target: WindowInfo) -> bool:
+    # SendInput can hit the floating button or another app despite game focus.
+    api = _api()
+    point, rect = w.POINT(), w.RECT()
+    if not api.cursor(c.byref(point)):
+        return False
+    hit = api.at_point(point)
+    hwnd = target.window_id
+    return bool(hit and api.root(hit, 2) == hwnd and _pid(hit) == target.pid
+                and api.to_client(hwnd, c.byref(point)) and api.client_rect(hwnd, c.byref(rect))
+                and rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom)
+
+
+def _send_mouse(mouse, on_submitted) -> None:
+    _, down, up, data = mouse
+    # Submit a click as a single batch so another input cannot split the pair.
+    events = (_Input * (2 if up else 1))()
+    events[0].mouse = _MouseInput(flags=down, data=data)
+    if up:
+        events[1].mouse = _MouseInput(flags=up, data=data)
+    sent = _api().send(len(events), events, c.sizeof(_Input))
+    if sent == 1 and up:
+        _api().send(1, c.byref(events[1]), c.sizeof(_Input))
+    if sent and on_submitted is not None:
+        on_submitted()
+    if sent != len(events):
+        raise FocusError("Windows 未完整接收鼠标操作，请检查目标窗口权限")
 
 
 def _send_scan(scan: int, *, up: bool) -> None:
@@ -182,7 +224,8 @@ class WindowsKeyboard:
     def __init__(self, target: WindowInfo, key: str = "`", hold_seconds: float = 0.06):
         name = key.strip().casefold()
         scan = _SCANS.get(_ALIASES.get(name, name))
-        if scan is None:
+        self.mouse = _MOUSE.get(name)
+        if scan is None and self.mouse is None:
             raise ValueError(f"Windows 不支持按键 {key!r}")
         if not math.isfinite(hold_seconds) or not 0 <= hold_seconds <= 0.5:
             raise ValueError("按住时间必须在 0～0.5 秒之间")
@@ -197,13 +240,18 @@ class WindowsKeyboard:
                 raise TargetUnfocused("目标窗口失焦；未发键")
             if any(api.key_state(mod) & 0x8000 for mod in _MODIFIERS):
                 raise KeyBusy("请松开 Ctrl、Alt、Shift 和 Windows 键")
-            vk = api.map_key(self.scan, 3)  # MAPVK_VSC_TO_VK_EX
+            vk = self.mouse[0] if self.mouse else api.map_key(self.scan, 3)  # MAPVK_VSC_TO_VK_EX
             if vk and api.key_state(vk) & 0x8000:
                 raise KeyBusy("目标按键正被手动按住")
             if cancelled():
                 raise FocusError("已停止；未发键")
+            if self.mouse and not _pointer_on_target(self.target):
+                raise KeyBusy("请将鼠标移到原游戏窗口内")
             if not is_focused(self.target):
                 raise TargetUnfocused("目标窗口失焦；未发键")
+            if self.mouse:
+                _send_mouse(self.mouse, on_submitted)
+                return
             # SendInput goes to the current foreground, not directly to an HWND.
             _send_scan(self.scan, up=False)
             try:

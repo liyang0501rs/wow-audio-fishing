@@ -129,6 +129,12 @@ class _ButtonController:
                 return True
         return False
 
+    def record_wheel(self, delta: float, *, modified: bool) -> bool:
+        if self.action_key is not None or self.pending_key is not None or modified or not delta:
+            return False
+        self.action_key = "wheel_up" if delta > 0 else "wheel_down"
+        return True
+
     def _retire_session(self) -> None:
         if self._session is not None:
             _, reels, _, _ = self._session.snapshot()
@@ -343,9 +349,11 @@ def run_button_ui(run_session: _RunSession) -> None:
         raise RuntimeError("原生启停按钮必须在主线程运行")
     import AppKit as ak
     import objc
-    from .macos import _KEYCODES, _MODIFIER_MASK
+    from .macos import _KEYCODES, _MODIFIER_MASK, _MOUSE_BUTTONS
 
     keys = {code: name for name, code in _KEYCODES.items()}
+    buttons = {code: name for name, code in _MOUSE_BUTTONS.items()}
+    mouse_types = (ak.NSEventTypeOtherMouseDown, ak.NSEventTypeOtherMouseUp, ak.NSEventTypeScrollWheel)
     controller = _ButtonController(run_session)
     interrupted = False
 
@@ -373,22 +381,42 @@ def run_button_ui(run_session: _RunSession) -> None:
                 )
                 if interrupted:
                     break
-                if panel.recording and not panel.isKeyWindow():
+                if (panel.recording and not panel.isKeyWindow()
+                        and controller.pending_key in _KEYCODES):
                     controller.pending_key = None
-                if (event is not None and panel.recording
-                        and event.type() in (ak.NSEventTypeKeyDown, ak.NSEventTypeKeyUp)
-                        and event.window() == panel):
+                kind = event.type() if event is not None else None
+                if panel.recording and kind in mouse_types:
+                    # A windowless NSEvent reports its location in screen coordinates.
+                    window = event.window()
+                    point = event.locationInWindow()
+                    if window is None:
+                        point = panel.convertPointFromScreen_(point)
+                    if window not in (None, panel) or not ak.NSPointInRect(point, button.bounds()):
+                        app.sendEvent_(event)
+                    else:
+                        modified = bool(event.modifierFlags() & _MODIFIER_MASK)
+                        if kind == ak.NSEventTypeScrollWheel:
+                            if not event.momentumPhase():
+                                controller.record_wheel(event.scrollingDeltaY(), modified=modified)
+                        else:
+                            controller.record_key(buttons.get(event.buttonNumber()),
+                                                  down=kind == ak.NSEventTypeOtherMouseDown,
+                                                  modified=modified, repeat=False)
+                elif (panel.recording and kind in (ak.NSEventTypeKeyDown, ak.NSEventTypeKeyUp)
+                      and event.window() == panel):
                     key = keys.get(event.keyCode())
                     flags = event.modifierFlags() & _MODIFIER_MASK
                     if key == "c" and flags == ak.NSEventModifierFlagControl:
                         interrupted = True
-                    elif controller.record_key(key, down=event.type() == ak.NSEventTypeKeyDown,
-                                               modified=bool(flags), repeat=event.isARepeat()):
-                        panel.orderOut_(None)
-                        panel.recording = False
-                        panel.orderFrontRegardless()
+                    else:
+                        controller.record_key(key, down=kind == ak.NSEventTypeKeyDown,
+                                              modified=bool(flags), repeat=event.isARepeat())
                 elif event is not None:
                     app.sendEvent_(event)
+                if panel.recording and controller.action_key is not None:
+                    panel.orderOut_(None)
+                    panel.recording = False
+                    panel.orderFrontRegardless()
                 button.render(controller.poll())
                 app.updateWindows()
     finally:

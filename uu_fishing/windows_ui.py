@@ -125,19 +125,30 @@ def _run_window(controller: _ButtonController) -> None:
                     controller.pending_key = None
                 if message == 0x0007 and wp:  # WM_SETFOCUS
                     previous_window = wp
-                if message in (0x0100, 0x0101):  # WM_KEYDOWN / WM_KEYUP
-                    scan = (lp >> 16) & 0xff
-                    if lp & (1 << 24):
-                        scan |= 0xe000
-                    if wp == ord("C") and key_pressed(0x11) & 0x8000:
-                        interrupted = True
-                    elif controller.record_key(keys.get(scan), down=message == 0x0100,
-                                               modified=any(key_pressed(k) & 0x8000 for k in _MODIFIERS),
-                                               repeat=bool(lp & (1 << 30))):
+                if message in (0x0100, 0x0101, 0x0207, 0x0208, 0x020A, 0x020B, 0x020C):
+                    modified = any(key_pressed(k) & 0x8000 for k in _MODIFIERS)
+                    if message == 0x020A:  # WM_MOUSEWHEEL can also arrive by keyboard focus.
+                        x, y = c.c_short(lp).value, c.c_short(lp >> 16).value
+                        rect = w.RECT()
+                        if get_rect(hwnd, c.byref(rect)) and rect.left <= x < rect.right and rect.top <= y < rect.bottom:
+                            controller.record_wheel(c.c_short(wp >> 16).value, modified=modified)
+                    elif message in (0x0207, 0x0208, 0x020B, 0x020C):  # middle / XBUTTON1 / XBUTTON2
+                        key = "mouse3" if message in (0x0207, 0x0208) else {1: "mouse4", 2: "mouse5"}.get(wp >> 16)
+                        controller.record_key(key, down=message in (0x0207, 0x020B), modified=modified, repeat=False)
+                    else:
+                        scan = (lp >> 16) & 0xff
+                        if lp & (1 << 24):
+                            scan |= 0xe000
+                        if wp == ord("C") and key_pressed(0x11) & 0x8000:
+                            interrupted = True
+                        else:
+                            controller.record_key(keys.get(scan), down=message == 0x0100,
+                                                  modified=modified, repeat=bool(lp & (1 << 30)))
+                    if controller.action_key is not None:
                         render(hwnd, controller.poll())
                         if previous_window and foreground() == hwnd:
                             activate(previous_window)
-                    return 0
+                    return int(message in (0x020B, 0x020C))
             if message == 0x0021:  # WM_MOUSEACTIVATE: receive the click without taking focus.
                 if controller.action_key is None:
                     previous_window = foreground()

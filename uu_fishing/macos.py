@@ -190,6 +190,13 @@ def _ax_hint() -> str:
 
 _INPUT_HINT = '在系统设置的隐私页查找「输入监控」（Input Monitoring）。仅 F8/F9 全局热键使用；单键测试不需要。'
 
+# Quartz numbers buttons from zero. Leave left/right for the floating controls.
+_MOUSE_BUTTONS = {f"mouse{i + 1}": i for i in range(2, 32)}
+_WHEEL = {"wheel_up": 1, "wheel_down": -1}
+# AppKit's destination window number, distinct from the windows under the pointer.
+# This Quartz field and CGEventSetWindowLocation are not public SDK interfaces.
+_EVENT_WINDOW_NUMBER = 51
+
 # Physical US ANSI key positions, not Unicode characters or key combinations.
 _KEYCODES: dict[str, int] = {
     **dict(zip("asdfhgzxcv", range(0x00, 0x0A))),
@@ -213,6 +220,13 @@ _KEY_ALIASES = {
 
 class _CGPoint(ctypes.Structure):
     _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+@dataclass(frozen=True)
+class _MouseDestination:
+    window_id: int
+    screen: _CGPoint
+    local: _CGPoint
 
 
 class _CGSize(ctypes.Structure):
@@ -267,6 +281,11 @@ class _MacFrameworks:
             (self._cg, "CGEventSourceFlagsState", [ctypes.c_int32], ctypes.c_uint64),
             (self._cg, "CGEventSourceKeyState", [ctypes.c_int32, ctypes.c_uint16], ctypes.c_bool),
             (self._cg, "CGEventCreateKeyboardEvent", [vp, ctypes.c_uint16, ctypes.c_bool], vp),
+            (self._cg, "CGEventCreateMouseEvent", [vp, ctypes.c_uint32, _CGPoint, ctypes.c_uint32], vp),
+            (self._cg, "CGEventCreateScrollWheelEvent", [vp, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32], vp),
+            (self._cg, "CGEventSetLocation", [vp, _CGPoint], None),
+            (self._cg, "CGEventSetIntegerValueField", [vp, ctypes.c_uint32, ctypes.c_int64], None),
+            (self._cg, "CGEventSourceButtonState", [ctypes.c_int32, ctypes.c_uint32], ctypes.c_bool),
             (self._cg, "CGEventPost", [ctypes.c_uint32, vp], None),
             (self._ax, "AXIsProcessTrusted", [], ctypes.c_bool),
             (self._ax, "AXUIElementCreateSystemWide", [], vp),
@@ -281,6 +300,7 @@ class _MacFrameworks:
         self._post_preflight = _bind(self._cg, "CGPreflightPostEventAccess", [], ctypes.c_bool, optional=True)
         self._post_request = _bind(self._cg, "CGRequestPostEventAccess", [], ctypes.c_bool, optional=True)
         self._post_to_pid = _bind(self._cg, "CGEventPostToPid", [ctypes.c_int, vp], None, optional=True)
+        self._set_window_location = _bind(self._cg, "CGEventSetWindowLocation", [vp, _CGPoint], None, optional=True)
         # Exact AX -> CG window identity. Never substitute a PID/title/stack-order guess.
         self._ax_window_id = _bind(self._ax, "_AXUIElementGetWindow", [vp, ctypes.POINTER(ctypes.c_uint32)], ctypes.c_int32, optional=True)
         self._ax_timeout = _bind(self._ax, "AXUIElementSetMessagingTimeout", [vp, ctypes.c_float], ctypes.c_int32, optional=True)
@@ -530,6 +550,41 @@ class _MacFrameworks:
             raise MacError("CGEventCreateKeyboardEvent 失败；没有发送按键")
         return event
 
+    def mouse_destination(self, target: WindowInfo | AppInfo) -> _MouseDestination:
+        if self._set_window_location is None:
+            raise MacError("此 macOS 版本不支持定向鼠标坐标，请改用键盘快捷键")
+        records = self.window_records()
+        candidates = [w for w in _windows_from_records(records) if w.pid == target.pid
+                      and (isinstance(target, AppInfo) or w.window_id == target.window_id)]
+        if len(candidates) != 1:
+            raise KeyBusy("无法确定唯一的目标窗口，请保留一个未最小化的游戏窗口")
+        window = next(r for r in records if r["window_id"] == candidates[0].window_id)
+        local = _CGPoint(window["width"] / 2, window["height"] / 2)
+        screen = _CGPoint(window["x"] + local.x, window["y"] + local.y)
+        return _MouseDestination(candidates[0].window_id, screen, local)
+
+    def create_mouse_event(self, key: str, dest: _MouseDestination, down: bool) -> Any:
+        if key in _WHEEL:
+            event = self._cg.CGEventCreateScrollWheelEvent(None, 1, 1, _WHEEL[key])
+        else:
+            button = _MOUSE_BUTTONS[key]
+            if down and self._cg.CGEventSourceButtonState(_HID_SYSTEM_STATE, button):
+                raise KeyBusy("鼠标键正被手动按住")
+            event = self._cg.CGEventCreateMouseEvent(None, 25 if down else 26, dest.screen, button)
+        if not event:
+            raise MacError("无法创建鼠标事件")
+        # A PID alone does not tell AppKit which view should receive the click.
+        # Keep both halves of a click addressed to the same window and point.
+        try:
+            if key in _WHEEL:
+                self._cg.CGEventSetLocation(event, dest.screen)
+            self._cg.CGEventSetIntegerValueField(event, _EVENT_WINDOW_NUMBER, dest.window_id)
+            self._set_window_location(event, dest.local)
+        except Exception:
+            self.release_event(event)
+            raise
+        return event
+
     def post_key_event(self, event: Any) -> None:
         # Global foreground event, NOT targeted/background delivery to a PID.
         self._cg.CGEventPost(_HID_EVENT_TAP, event)
@@ -684,7 +739,7 @@ class MacKeyboard:
             raise ValueError("按键必须是单个物理键名称，例如 backtick/grave/`，不支持组合键")
         name = key.strip().lower()
         name = _KEY_ALIASES.get(name, name)
-        if name not in _KEYCODES:
+        if name not in _KEYCODES and name not in _MOUSE_BUTTONS and name not in _WHEEL:
             raise ValueError(f"不支持的物理按键 {key!r}；可用 backtick/grave/`、字母数字、F1-F12 或常用导航键，不支持组合键")
         if isinstance(hold_seconds, bool):
             raise ValueError("hold_seconds 必须是有限且非负的秒数")
@@ -697,7 +752,7 @@ class MacKeyboard:
         self.target = target
         self.key = name
         self.hold_seconds = hold
-        self._keycode = _KEYCODES[name]
+        self._keycode = _KEYCODES.get(name)
         self._on_target_check = on_target_check
 
     def _target_verified(self, stage: str, kind: str = "auto") -> bool:
@@ -759,6 +814,8 @@ class MacKeyboard:
             or not isinstance(self.target, AppInfo) or self.target.launch_time is None
         ):
             raise MacError("后台按键必须定向发送给可核验的游戏或远程客户端进程")
+        if self._keycode is None and not targeted:
+            raise MacError("鼠标操作只允许定向发送给原目标")
         if isinstance(self.target, AppInfo) and not targeted and not allow_app_system_event:
             raise MacError("应用锁定只允许定向发键")
         with _keyboard_lock:
@@ -770,8 +827,14 @@ class MacKeyboard:
             down = up = None
             try:
                 self._check_ready(backend, targeted=targeted, background=background)
-                down = backend.create_key_event(self._keycode, True)
-                up = backend.create_key_event(self._keycode, False)
+                if self._keycode is None:
+                    dest = backend.mouse_destination(self.target)
+                    down = backend.create_mouse_event(self.key, dest, True)
+                    if self.key not in _WHEEL:
+                        up = backend.create_mouse_event(self.key, dest, False)
+                else:
+                    down = backend.create_key_event(self._keycode, True)
+                    up = backend.create_key_event(self._keycode, False)
                 # Creation/permission checks are not allowed to leave a stale focus decision.
                 self._check_ready(backend, targeted=targeted, background=background)
                 if cancelled():
@@ -780,10 +843,11 @@ class MacKeyboard:
                     post(down)
                     if on_submitted is not None:
                         on_submitted()
-                    self._hold_key(backend, background=background)
+                    if up is not None:
+                        self._hold_key(backend, background=background)
                 finally:
                     # Even a failed key-down call may already have reached the OS.
-                    if background is None or self._target_verified("key_up"):
+                    if up is not None and (background is None or self._target_verified("key_up")):
                         post(up)
             except MacError:
                 raise
