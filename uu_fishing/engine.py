@@ -197,7 +197,7 @@ class FishingEngine:
         (self.action if action is None else action)()
         return True
 
-    def run(self) -> Stats:
+    def run(self, *, audio_ready: bool = False) -> Stats:
         started = self.clock()
         self._last_audible = started
         limit = self.cfg.limits.duration_minutes
@@ -207,10 +207,18 @@ class FishingEngine:
                 if self.clock() >= session_deadline:
                     self.controls.stop("达到运行时长限制（包含暂停时间）")
                     break
-                # Drain while paused/settling too: old audio must not fill a queue or trigger later.
-                chunk = self.source.read()
+                # A warmed GUI stream has already delivered a fresh frame. Cast now;
+                # after reeling/timeouts wake on the deadline even between audio blocks.
+                first_cast = audio_ready and self._generation == -1
+                if first_cast:
+                    chunk = None
+                elif (self.state in (State.LOOT_WAIT, State.RETRY_WAIT) and not self._waiting_for_focus
+                      and hasattr(self.source, "read_until")):
+                    chunk = self.source.read_until(self._deadline)
+                else:
+                    chunk = self.source.read()
                 now = self.clock()
-                samples = np.asarray(chunk.samples)
+                samples = np.asarray(chunk.samples) if chunk is not None else np.empty(0)
                 if samples.size and not np.isfinite(samples).all():
                     raise RuntimeError("音频包含非有限数值，已停止")
                 if self._awaiting_audio and np.any(np.abs(samples) > 0.00003):
@@ -238,7 +246,8 @@ class FishingEngine:
                         state = State.RESYNC if now < self._cast_safe_after else State.READY
                         self._set_state(state, reason="继续；丢弃旧音频并重新同步",
                                         wait_seconds=max(0.0, self._cast_safe_after - now))
-                    continue
+                    if not first_cast:
+                        continue
                 if paused:
                     continue
                 if not self._focus_ok():
@@ -261,7 +270,7 @@ class FishingEngine:
                         self._set_state(State.LISTEN, timeout=0.0)
                 except ActionBlocked as exc:
                     self._pause(str(exc))
-                if now - self._last_status >= 0.3:
+                if chunk is not None and now - self._last_status >= 0.3:
                     self._last_status = now
                     best = getattr(self.detector, "best_heard", None)
                     self._event("status", level_dbfs=round(level, 1),
@@ -287,9 +296,8 @@ class FishingEngine:
             completed_at = self.clock()
         except InputDeferred as exc:
             if exc.submitted:
-                # An interrupted tap may have reached the game. Wait out the old cast.
+                # Keep the old cast's safety deadline; only a completed reel starts a loot wait.
                 self.state = State.RESYNC
-                self._cast_safe_after = max(self._cast_safe_after, self.clock() + timing.loot_wait_seconds)
             raise
         finally:
             # Keep bite before action in the output, without writing it before the key.
@@ -366,7 +374,24 @@ class FishingEngine:
             if now >= self._cast_safe_after:
                 self._set_state(State.READY)
             return
-        if self.state == State.LOOT_WAIT:
+        if self.state == State.LISTEN and now >= self._deadline:
+            self.stats.timeouts += 1
+            self.stats.consecutive_timeouts += 1
+            self._event("timeout", consecutive=self.stats.consecutive_timeouts)
+            if self._awaiting_audio:
+                self._pause("首竿全程未采到游戏声音，未重抛；请用 listen 检查采音")
+                return
+            if self.stats.consecutive_timeouts >= self.cfg.limits.max_consecutive_timeouts:
+                self._pause("连续超时")
+                return
+            if timing.retry_wait_seconds > 0:
+                self._clear_audio()
+                self._deadline = now + timing.retry_wait_seconds
+                self._set_state(State.RETRY_WAIT)
+                return
+            # No reel took place. Reuse the guarded cast path in this same iteration.
+            self._set_state(State.READY)
+        if self.state in (State.LOOT_WAIT, State.RETRY_WAIT):
             if now < self._deadline:
                 return
             # Recast on the first eligible chunk, not a whole audio block later.
@@ -396,19 +421,6 @@ class FishingEngine:
                 self._set_state(State.LISTEN, timeout=max(0.0, self._deadline - now))
             return
         if self.state == State.LISTEN:
-            if now >= self._deadline:
-                self.stats.timeouts += 1
-                self.stats.consecutive_timeouts += 1
-                self._event("timeout", consecutive=self.stats.consecutive_timeouts)
-                self._clear_audio()
-                if self._awaiting_audio:
-                    self._pause("首竿全程未采到游戏声音，未重抛；请用 listen 检查采音")
-                elif self.stats.consecutive_timeouts >= self.cfg.limits.max_consecutive_timeouts:
-                    self._pause("连续超时")
-                else:
-                    self._deadline = now + timing.retry_wait_seconds
-                    self._set_state(State.RETRY_WAIT)
-                return
             events = self.detector.feed(chunk)
             if events:
                 self._near_miss.discard()
@@ -432,5 +444,3 @@ class FishingEngine:
             if now >= self._deadline:
                 self._reel()
             return
-        if self.state == State.RETRY_WAIT and now >= self._deadline:
-            self._set_state(State.READY)

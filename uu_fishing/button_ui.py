@@ -17,12 +17,15 @@ class ButtonUpdate(Protocol):
 
 
 _RunSession = Callable[[Controls, ButtonUpdate, str], None]
+_ShortcutPID = Callable[[int | None], int | None]
 _ButtonDisplay = tuple[str, str, str]  # background, text, text color
 _ACTIVE_COLORS = ("orange", "green")
 _SCORE_INTERVAL = 0.2
 _BUTTON_SIZE = 60
 _FONT_FACE = "Arial"
 _FONT_SIZE = 24
+_PROMPT_SIZE = 17
+_WHEEL_GAP = 0.30
 
 
 def _button_position(left, top, width, height):
@@ -62,7 +65,7 @@ class _Session:
     def __init__(self, run_session: _RunSession, action_key: str) -> None:
         self.controls = Controls(paused=False)
         self._lock = threading.Lock()
-        self._color = "orange"
+        self._color = "green"
         self._peak: float | None = None
         self._reel_score: float | None = None
         self._reels = 0
@@ -104,8 +107,12 @@ class _Session:
 class _ButtonController:
     """Click, poll and close run only on the UI thread; workers publish to their own mailbox."""
 
-    def __init__(self, run_session: _RunSession) -> None:
+    def __init__(self, run_session: _RunSession, shortcut_pid: _ShortcutPID) -> None:
         self._run_session = run_session
+        self.shortcut_pid = shortcut_pid
+        self.shortcut: str | None = None
+        self._shortcut_held = False
+        self._last_wheel = -float("inf")
         self.action_key: str | None = None
         self.pending_key: str | None = None
         self._session: _Session | None = None
@@ -114,6 +121,16 @@ class _ButtonController:
         self._score_text = ""
         self._next_score_at = 0.0
         self.exit_requested = False
+
+    def _bind(self, key: str) -> bool:
+        if self.shortcut is None:
+            self.shortcut = key
+        elif key == self.shortcut:
+            print("钓鱼键请换一个键", flush=True)
+            return False
+        else:
+            self.action_key = key
+        return True
 
     def record_key(self, key: str | None, *, down: bool, modified: bool, repeat: bool) -> bool:
         """Wait for the matching release before returning keyboard focus."""
@@ -125,15 +142,44 @@ class _ButtonController:
         elif key == self.pending_key:
             self.pending_key = None
             if not modified:
-                self.action_key = key
-                return True
+                return self._bind(key)
         return False
+
+    def _new_scroll(self) -> bool:
+        now = time.monotonic()
+        fresh = now - self._last_wheel >= _WHEEL_GAP
+        self._last_wheel = now
+        return fresh
 
     def record_wheel(self, delta: float, *, modified: bool) -> bool:
         if self.action_key is not None or self.pending_key is not None or modified or not delta:
             return False
-        self.action_key = "wheel_up" if delta > 0 else "wheel_down"
+        return self._new_scroll() and self._bind("wheel_up" if delta > 0 else "wheel_down")
+
+    def shortcut_event(self, pid: int, *, down: bool, modified: bool, repeat: bool = False) -> bool:
+        """Only the selected shortcut reaches here, on the native UI thread."""
+        if self.exit_requested or self.action_key is None:
+            return False
+        if self._shortcut_held and self.shortcut_pid(None) != pid:
+            self.shortcut_reset()
+            return False
+        if not down:
+            held, self._shortcut_held = self._shortcut_held, False
+            return held
+        if self._shortcut_held:
+            return True
+        if modified or repeat or self.shortcut_pid(pid) != pid:
+            return False
+        if self.shortcut in ("wheel_up", "wheel_down"):
+            if not self._new_scroll():
+                return True
+        else:
+            self._shortcut_held = True
+        self.click()
         return True
+
+    def shortcut_reset(self) -> None:
+        self._shortcut_held = False
 
     def _retire_session(self) -> None:
         if self._session is not None:
@@ -160,13 +206,15 @@ class _ButtonController:
             self._session = None
             print(f"无法启动钓鱼线程：{exc}", file=sys.stderr)
         else:
-            self._color = "orange"
-            return "orange", "", "black"
+            self._color = "green"
+            self._score_text = ""
+            self._next_score_at = time.monotonic() + _SCORE_INTERVAL
+            return "green", str(self._reels) if self._reels else "", "white"
         return self.poll()
 
     def poll(self) -> _ButtonDisplay:
         if self.action_key is None:
-            return "red", "按键", "white"
+            return "red", "快捷键" if self.shortcut is None else "钓鱼键", "white"
         session = self._session
         active_reels = 0
         reel_score = None
@@ -286,7 +334,8 @@ def _button_class(ak, objc):
             path.stroke()
             if number:
                 bounds = self.bounds()
-                font = ak.NSFont.fontWithName_size_(f"{_FONT_FACE}-BoldMT", _FONT_SIZE)
+                font = (ak.NSFont.boldSystemFontOfSize_(_PROMPT_SIZE) if self._controller.action_key is None
+                        else ak.NSFont.fontWithName_size_(f"{_FONT_FACE}-BoldMT", _FONT_SIZE))
                 attributes = {
                     ak.NSFontAttributeName: font or ak.NSFont.boldSystemFontOfSize_(_FONT_SIZE),
                     ak.NSForegroundColorAttributeName: (ak.NSColor.whiteColor() if ink == "white"
@@ -336,7 +385,7 @@ def _make_panel(ak, objc, controller: _ButtonController):
     return panel, button
 
 
-def run_button_ui(run_session: _RunSession) -> None:
+def run_button_ui(run_session: _RunSession, shortcut_pid: _ShortcutPID) -> None:
     """Run AppKit on the main thread; call run_session(controls, show, key) on clicks.
 
     The callback must return after controls.stop_event is set, including resource cleanup.
@@ -350,11 +399,13 @@ def run_button_ui(run_session: _RunSession) -> None:
     import AppKit as ak
     import objc
     from .macos import _KEYCODES, _MODIFIER_MASK, _MOUSE_BUTTONS
+    from .mac_shortcut import MacShortcut
 
     keys = {code: name for name, code in _KEYCODES.items()}
     buttons = {code: name for name, code in _MOUSE_BUTTONS.items()}
     mouse_types = (ak.NSEventTypeOtherMouseDown, ak.NSEventTypeOtherMouseUp, ak.NSEventTypeScrollWheel)
-    controller = _ButtonController(run_session)
+    controller = _ButtonController(run_session, shortcut_pid)
+    shortcut = MacShortcut(controller)
     interrupted = False
 
     def on_interrupt(signum, frame):
@@ -417,10 +468,13 @@ def run_button_ui(run_session: _RunSession) -> None:
                     panel.orderOut_(None)
                     panel.recording = False
                     panel.orderFrontRegardless()
+                if not panel.recording:
+                    shortcut.update()
                 button.render(controller.poll())
                 app.updateWindows()
     finally:
         try:
+            shortcut.close()
             if panel is not None:
                 panel.orderOut_(None)
         finally:

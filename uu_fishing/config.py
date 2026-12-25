@@ -51,7 +51,7 @@ class TimingConfig:
     settle_seconds: float = 1.8
     bite_timeout_seconds: float = 31.0
     loot_wait_seconds: float = 0.5
-    retry_wait_seconds: float = 1.0
+    retry_wait_seconds: float = 0.0
     reel_delay_seconds: float = 0.0  # 0 = reel inside the block that detected the bite.
 
 
@@ -138,7 +138,7 @@ def validate_config(cfg: AppConfig) -> AppConfig:
     _number(t.bite_timeout_seconds, "timing.bite_timeout_seconds", 2, 120)
     _number(t.reel_delay_seconds, "timing.reel_delay_seconds", 0.0, 30)
     _number(t.loot_wait_seconds, "timing.loot_wait_seconds", 0.1, 30)
-    _number(t.retry_wait_seconds, "timing.retry_wait_seconds", 0.1, 30)
+    _number(t.retry_wait_seconds, "timing.retry_wait_seconds", 0, 30)
     _number(limits.max_reels, "limits.max_reels", 0, 1000000, integer=True)
     _number(limits.duration_minutes, "limits.duration_minutes", 0, 1440)
     _number(limits.max_consecutive_timeouts, "limits.max_consecutive_timeouts", 1, 100, integer=True)

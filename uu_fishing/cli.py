@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import sys
+import threading
 import time
 from typing import Any
 from unicodedata import east_asian_width
@@ -285,7 +286,7 @@ def _diagnose_macos(cfg: AppConfig, request_permissions: bool) -> bool:
         print("[INFO] 正在向系统请求权限；不保证弹窗或立即生效。设置后请重开终端，运行 doctor --no-audio 复查。")
     for name, check, required in (("前台窗口控制（AX）", accessibility_status, True),
                                   ("Quartz 发键权限", keyboard_post_status, True),
-                                  ("F8/F9 输入监控（仅 --hotkeys）", input_monitoring_status, False)):
+                                  ("快捷键输入监控", input_monitoring_status, False)):
         missing = "FAIL" if required else "INFO"
         try:
             permitted, detail = check(request=request_permissions and required)
@@ -512,7 +513,59 @@ def cmd_test_background_key(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select_gui_target=None) -> int:
+class _GuiAudio:
+    """One detector and playback stream per floating button, one active session at a time."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.detector = None
+        self.source = None
+        self.target = None
+        self._lock = threading.Lock()
+        self._prepared = False
+
+    def prepare(self, target):
+        # The foreground probe runs on the UI thread; never wait for a device there.
+        if self._prepared or self.source is not None or not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self.detector is None:
+                self.detector = _detector(self.cfg)
+            if sys.platform != "darwin" or target is not None:
+                self._prepared = True
+                self._open(self.cfg, target)
+        except (OSError, RuntimeError, ValueError):
+            # Retry on explicit start; a failed preflight must not disable the shortcut.
+            self._prepared = True
+        finally:
+            self._lock.release()
+
+    def _open(self, cfg, target):
+        source = _source(cfg, target=target)
+        source.prepare()
+        self.source, self.target = source, target
+
+    def acquire(self, cfg, target):
+        with self._lock:
+            if (self.detector is None or self.cfg.detector != cfg.detector
+                    or self.cfg.templates_path != cfg.templates_path):
+                self.detector = _detector(cfg)
+            if self.source is not None and (self.source.failed or self.cfg.audio != cfg.audio
+                                            or (sys.platform == "darwin" and target != self.target)):
+                self.close()
+            self.cfg = cfg
+            if self.source is None:
+                self._open(cfg, target)
+            return self.detector, self.source
+
+    def close(self):
+        source, self.source = self.source, None
+        if source is not None:
+            source.close()
+
+
+def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select_gui_target=None,
+            gui_audio=None) -> int:
     from .audio import AudioCancelled
     from .engine import ActionBlocked, Controls, FishingEngine, FocusLost, InputDeferred
     desktop = _desktop_backend()
@@ -583,7 +636,7 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
                 bite_score = data["score"]
             elif event == "state" and data["state"] == "paused":
                 controls.stop(data.get("reason", "暂停"))
-            elif event == "state" and data["state"] in ("ready", "resync", "retry_wait"):
+            elif event == "state" and data["state"] in ("resync", "retry_wait"):
                 show_button("orange")
             return
         if hud is None:
@@ -616,6 +669,8 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
             except desktop.TargetUnfocused as exc:
                 raise FocusLost(str(exc), submitted=submitted) from exc
             except desktop.KeyBusy as exc:
+                if show_button is not None:
+                    show_button("orange")
                 raise InputDeferred(str(exc), submitted=submitted) from exc
             except desktop.FocusError as exc:
                 raise ActionBlocked(str(exc)) from exc
@@ -699,10 +754,15 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
                 phase = "锁定前台窗口"
                 target = _focused_target(cfg)
             phase = "加载音效模板"
-            detector = _detector(cfg)
-            phase = "实时音频"
-            source = stack.enter_context(_source(cfg, target=target, cancel=controls.stop_event))
-            source.read()  # A quiet game still supplies frames; a broken stream does not.
+            if gui_audio is not None:
+                detector, stream = gui_audio.acquire(cfg, target)
+                phase = "实时音频"
+                source = stack.enter_context(stream.session(controls.stop_event))
+            else:
+                detector = _detector(cfg)
+                phase = "实时音频"
+                source = stack.enter_context(_source(cfg, target=target, cancel=controls.stop_event))
+                source.read()  # A quiet game still supplies frames; a broken stream does not.
             if auto_start and not mac_select:
                 phase = "启动倒计时"
                 if not _countdown(delay, controls.stop_event.is_set, consume=source.read,
@@ -732,7 +792,7 @@ def cmd_run(args: argparse.Namespace, *, controls=None, show_button=None, select
                                     verify_audio_before_retry=real_input and source.mac_app is not None,
                                     preview_score=preview_score if show_button is not None else None)
             phase = "钓鱼循环"
-            engine.run()
+            engine.run(audio_ready=gui_audio is not None)
             phase = "关闭音频和状态条"
     except AudioCancelled:
         if not controls.stop_event.is_set():
@@ -769,21 +829,45 @@ def cmd_gui(args: argparse.Namespace) -> int:
         # Launching from a terminal commonly means no game is frontmost yet.
         locked_target = None
 
+    audio = _GuiAudio(cfg)
+    audio.prepare(locked_target)
+
     def select_target(cfg):
         nonlocal locked_target
         if locked_target is None:
             locked_target = _gui_target(cfg)
         return locked_target
 
+    def shortcut_pid(pressed_pid):
+        """Probe without locking; commit the selection only on a matching press."""
+        nonlocal locked_target
+        try:
+            target = locked_target or _gui_target(cfg)
+            if not _desktop_backend().is_focused(target):
+                return None
+            if pressed_pid is None:
+                audio.prepare(target)
+            if pressed_pid is not None:
+                if target.pid != pressed_pid:
+                    return None
+                locked_target = target
+            return target.pid
+        except (OSError, RuntimeError, ValueError):
+            return None
+
     def run_session(controls, show, action_key):
-        # The button click is the opt-in; merely starting `gui` opens no device.
+        # Only an explicit start may send input.
         run_args = argparse.Namespace(config=args.config, window_id=None, action_key=action_key,
                                       log_dir=getattr(args, "log_dir", None),
                                       enable_input=True, targeted=True, auto_start=True,
                                       hotkeys=False, minutes=0.0, max_reels=getattr(args, "max_reels", 0))
-        cmd_run(run_args, controls=controls, show_button=show, select_gui_target=select_target)
+        cmd_run(run_args, controls=controls, show_button=show, select_gui_target=select_target,
+                gui_audio=audio)
 
-    run_button_ui(run_session)
+    try:
+        run_button_ui(run_session, shortcut_pid)
+    finally:
+        audio.close()
     return 0
 
 
@@ -849,7 +933,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--threshold", type=float)
     run.add_argument("--minutes", type=float)
     run.add_argument("--max-reels", type=int)
-    gui = command("gui", "打开钓鱼浮窗；点击才开始采音和发键", cmd_gui)
+    gui = command("gui", "打开钓鱼浮窗并预热采音；手动启动后才发键", cmd_gui)
     gui.add_argument("--max-reels", type=int, default=0, help="本次会话的收杆上限，0 表示不限")
     return parser
 

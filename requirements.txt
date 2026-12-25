@@ -1,7 +1,8 @@
 # Use Python 3.12 (arm64 on M-series Macs, x64 on Windows).
 numpy>=1.26,<3
-# The read-only floating status panel uses native AppKit, only on macOS.
+# Native floating controls and per-process shortcut events on macOS.
 pyobjc-framework-Cocoa>=10,<14; sys_platform == "darwin"
+pyobjc-framework-Quartz>=10,<14; sys_platform == "darwin"
 # Global F8/F9 controls are only needed on macOS.
 pynput>=1.7.6,<2; sys_platform == "darwin"
 PyAudioWPatch==0.2.12.9; sys_platform == "win32"

@@ -7,8 +7,10 @@ import signal
 import threading
 import time
 
-from .button_ui import _BUTTON_SIZE, _FONT_FACE, _FONT_SIZE, _ButtonController, _ButtonGesture, _RunSession, _button_position
+from .button_ui import (_BUTTON_SIZE, _FONT_FACE, _FONT_SIZE, _PROMPT_SIZE, _ButtonController,
+                        _ButtonGesture, _RunSession, _ShortcutPID, _button_position)
 from .windows_input import _MODIFIERS, _SCANS, _bind
+from .windows_shortcut import WindowsShortcut
 
 
 class _Paint(c.Structure):
@@ -20,10 +22,10 @@ def _rgb(r, g, b):
     return r | g << 8 | b << 16
 
 
-def run_button_ui(run_session: _RunSession) -> None:
+def run_button_ui(run_session: _RunSession, shortcut_pid: _ShortcutPID) -> None:
     if threading.current_thread() is not threading.main_thread():
         raise RuntimeError("Windows 浮窗必须在主线程运行")
-    controller = _ButtonController(run_session)
+    controller = _ButtonController(run_session, shortcut_pid)
     try:
         _run_window(controller)
     finally:
@@ -43,6 +45,7 @@ def _run_window(controller: _ButtonController) -> None:
                     ("background", w.HBRUSH), ("menu", w.LPCWSTR), ("name", w.LPCWSTR)]
 
     instance = _bind(kernel, "GetModuleHandleW", w.HINSTANCE, w.LPCWSTR)(None)
+    shortcut = WindowsShortcut(controller, user, instance)
     register = _bind(user, "RegisterClassW", w.ATOM, c.POINTER(WindowClass))
     unregister = _bind(user, "UnregisterClassW", w.BOOL, w.LPCWSTR, w.HINSTANCE)
     create = _bind(user, "CreateWindowExW", w.HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
@@ -101,7 +104,8 @@ def _run_window(controller: _ButtonController) -> None:
         try:
             fill(dc, c.byref(rect), bg)
             if number:
-                handle = font(-_FONT_SIZE, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, _FONT_FACE)
+                font_size = _PROMPT_SIZE if controller.action_key is None else _FONT_SIZE
+                handle = font(-font_size, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, _FONT_FACE)
                 previous = select(dc, handle) if handle else None
                 try:
                     background(dc, 1)  # TRANSPARENT
@@ -144,10 +148,9 @@ def _run_window(controller: _ButtonController) -> None:
                         else:
                             controller.record_key(keys.get(scan), down=message == 0x0100,
                                                   modified=modified, repeat=bool(lp & (1 << 30)))
-                    if controller.action_key is not None:
-                        render(hwnd, controller.poll())
-                        if previous_window and foreground() == hwnd:
-                            activate(previous_window)
+                    render(hwnd, controller.poll())
+                    if controller.action_key is not None and previous_window and foreground() == hwnd:
+                        activate(previous_window)
                     return int(message in (0x020B, 0x020C))
             if message == 0x0021:  # WM_MOUSEACTIVATE: receive the click without taking focus.
                 if controller.action_key is None:
@@ -230,12 +233,15 @@ def _run_window(controller: _ButtonController) -> None:
                     break
                 dispatch(c.byref(message))
             if not done and not interrupted:
+                if controller.action_key is not None:
+                    shortcut.update()
                 # A nonactivating window might not receive mouse messages outside its bounds.
                 if gesture.origin is not None:
                     handle(hwnd, 0x0200 if key_state(0x01) & 0x8000 else 0x0202, 0, 0)
                 render(hwnd, controller.poll())
                 time.sleep(0.02)
     finally:
+        shortcut.close()
         if hwnd:
             destroy(hwnd)
         unregister(class_name, instance)

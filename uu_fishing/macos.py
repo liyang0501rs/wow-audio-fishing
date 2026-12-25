@@ -188,7 +188,7 @@ def _ax_hint() -> str:
     return '在「隐私与安全性」查看辅助功能（Accessibility）中本次启动程序的终端/IDE。'
 
 
-_INPUT_HINT = '在系统设置的隐私页查找「输入监控」（Input Monitoring）。仅 F8/F9 全局热键使用；单键测试不需要。'
+_INPUT_HINT = '在系统设置的隐私页查找「输入监控」（Input Monitoring）。键盘启停快捷键或 F8/F9 热键可能需要此权限。'
 
 # Quartz numbers buttons from zero. Leave left/right for the floating controls.
 _MOUSE_BUTTONS = {f"mouse{i + 1}": i for i in range(2, 32)}

@@ -29,8 +29,8 @@ start_delay_seconds = 0.0     # 浮窗不倒计时。Windows 命令行真实发�
 settle_seconds = 1.8          # 抛竿后屏蔽入水音效，再清空旧音频开始监听。
 bite_timeout_seconds = 31.0   # 入水屏蔽期结束后的监听时长，不含 settle_seconds。
 reel_delay_seconds = 0.0      # 0=识别到咬钩的同一块音频立即收杆。
-loot_wait_seconds = 1.0       # 收杆按键完成后至少等待这段时间再抛下一竿。
-retry_wait_seconds = 1.0
+loot_wait_seconds = 0.5       # 正常收杆后自动重抛才等待；手动启动不沿用。
+retry_wait_seconds = 0.0      # 咬钩超时没有收杆，直接重抛。
 
 [limits]
 max_reels = 0                # 0=不按收杆动作次数限制；动作不代表已获得物品。

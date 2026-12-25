@@ -4,6 +4,7 @@ Capture lifetimes are owned by the worker thread, with a bounded join on close.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import platform
@@ -137,6 +138,8 @@ class LiveAudioSource:
         self._thread: threading.Thread | None = None
         self._error: AudioError | None = None
         self._closed = False
+        self._idle = False
+        self._last_frame = -math.inf
         self._name = mac_app.name if mac_app is not None else windows_device
 
     @property
@@ -166,9 +169,38 @@ class LiveAudioSource:
         if self._closed:
             raise AudioError("Audio source is closed")
 
-    def _start(self) -> None:
+    @property
+    def failed(self) -> bool:
+        return self._error is not None
+
+    def prepare(self) -> None:
+        """Open asynchronously for the floating button; discard audio until activated."""
+        self._idle = True
+        self._launch()
+
+    @contextmanager
+    def session(self, cancel: threading.Event):
+        """Give one fishing session fresh audio without tying the driver to its stop flag."""
+        self._cancel = cancel
+        try:
+            self._start()
+            with self._lock:
+                self._clear_queue()
+                self._idle = False
+                fresh = time.monotonic() - self._last_frame <= min(2 * self.block_seconds, self.read_timeout)
+            if not fresh:
+                self.read()  # Cold or stalled: require a real frame before the first cast.
+            self._check()
+            yield self
+        finally:
+            with self._lock:
+                self._idle = True
+                self._clear_queue()
+                self._cancel = None
+
+    def _launch(self) -> None:
         self._check()
-        open_timeout = self.read_timeout
+        self._open_timeout = self.read_timeout
         if self._thread is None:
             system = platform.system()
             if system == "Windows":
@@ -178,17 +210,22 @@ class LiveAudioSource:
                 if self.mac_app is None:
                     raise AudioError("Core Audio Tap 需要指定采音应用")
                 from .macos_audio import TAP_START_TIMEOUT, open_app_tap
-                open_timeout = TAP_START_TIMEOUT
+                self._open_timeout = TAP_START_TIMEOUT
                 capture = open_app_tap(self.mac_app, self.block_seconds, self._stop)
             else:
                 raise AudioError("实时采音仅支持 macOS 或 Windows；可用 WAV 离线识别")
             self._thread = threading.Thread(target=self._produce, args=(capture,), name="uu-fishing-audio", daemon=True)
             self._thread.start()
-        deadline = time.monotonic() + open_timeout
+
+    def _start(self) -> None:
+        if self._thread is None:
+            self._launch()
+        self._check()
+        deadline = time.monotonic() + self._open_timeout
         while not self._ready.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
             self._check()
             if time.monotonic() >= deadline:
-                self._fail(AudioError(f"Audio input did not open within {open_timeout:g} seconds"))
+                self._fail(AudioError(f"Audio input did not open within {self._open_timeout:g} seconds"))
                 break
         self._check()
 
@@ -210,14 +247,20 @@ class LiveAudioSource:
                         captured = captured.mean(axis=1, dtype=np.float64).astype(np.float32)
                     if captured.ndim != 1 or not captured.size or not np.all(np.isfinite(captured)):
                         raise AudioError("Audio input returned an empty or invalid frame (stream disconnected)")
+                    with self._lock:
+                        self._last_frame = captured_at
+                        if self._idle:
+                            continue
                     samples = resampler.process(captured)
                     if not samples.size:
                         continue
                     chunk = AudioChunk(samples=samples, sample_rate=self.sample_rate, t_end=captured_at)
-                    try:
-                        self._queue.put_nowait(chunk)
-                    except queue.Full as exc:
-                        raise AudioError("Audio capture queue overflowed; refusing stale audio (restart capture)") from exc
+                    with self._lock:
+                        if not self._idle:
+                            try:
+                                self._queue.put_nowait(chunk)
+                            except queue.Full as exc:
+                                raise AudioError("Audio capture queue overflowed; refusing stale audio (restart capture)") from exc
         except Exception as exc:
             if not self._stop.is_set():
                 self._fail(exc if isinstance(exc, AudioError) else AudioError(f"Audio capture failed: {exc}"))
@@ -237,6 +280,15 @@ class LiveAudioSource:
 
     def read(self, timeout: float | None = None) -> AudioChunk:
         """Read fresh audio; timeout is a fatal stream-health failure, not silence."""
+        chunk = self._read(timeout, None)
+        assert chunk is not None
+        return chunk
+
+    def read_until(self, wake_at: float) -> AudioChunk | None:
+        """A scheduled recast can fall between frames; the timer isn't a stream error."""
+        return self._read(None, wake_at)
+
+    def _read(self, timeout: float | None, wake_at: float | None) -> AudioChunk | None:
         self._start()
         wait = self.read_timeout if timeout is None else float(timeout)
         if not math.isfinite(wait) or wait < 0:
@@ -244,10 +296,13 @@ class LiveAudioSource:
         deadline = time.monotonic() + wait
         while True:
             self._check()
+            now = time.monotonic()
+            if wake_at is not None and now >= wake_at and wake_at < deadline:
+                return None
             try:
                 chunk = self._queue.get_nowait()
             except queue.Empty:
-                remaining = deadline - time.monotonic()
+                remaining = (deadline if wake_at is None else min(deadline, wake_at)) - now
                 if remaining <= 0:
                     self._fail(AudioError(f"Audio input stalled: no frame within {wait:g} seconds"))
                     self._check()
